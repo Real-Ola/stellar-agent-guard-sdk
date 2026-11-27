@@ -23,16 +23,21 @@
 export {
   AdapterConfigError,
   AdapterMappingError,
+  AuthRefreshError,
   BroadcastError,
   ContractResponseError,
+  FeeCapExceededError,
   GuardError,
+  GuardUndeterminedError,
   InvalidFeeCeilingError,
   InvalidInputError,
   PolicyDecodeError,
   PolicyEncodeError,
   PolicyFileReadError,
   PolicyValidationError,
+  SignerTimeoutError,
   SigningError,
+  RateLimitedError,
   SimulationError,
 } from "./errors.ts";
 
@@ -65,6 +70,7 @@ export type {
 } from "./reasons.ts";
 
 export {
+  DEFAULT_GUARD_POLICY,
   POLICY_RULE_IDS,
   deadManRemaining,
   decodeCheckResult,
@@ -78,6 +84,7 @@ export {
   isDeadManFrozen,
   isPublicKeyHex,
   isStrKeyAddress,
+  policyAddressComparisonKey,
   policyFromScVal,
   policyToScVal,
   readPersistentEntry,
@@ -91,10 +98,15 @@ export {
 
 export type { ActiveWindowState, DescribePolicyOptions } from "./policy.ts";
 
-export { DMS_WARN_RATIO_DEFAULT, dmsUrgency } from "./dms.ts";
-export { policyDiff } from "./policy-diff.ts";
+export { DMS_WARN_RATIO_DEFAULT, dmsUrgency, formatDmsCountdown } from "./dms.ts";
+export { formatPolicyDiff, policyDiff } from "./policy-diff.ts";
 export type { PolicyChange, PolicyValue } from "./policy-diff.ts";
-export type { DmsUrgency } from "./dms.ts";
+export type {
+  DmsCountdown,
+  DmsCountdownState,
+  DmsUrgency,
+  FormatDmsCountdownOptions,
+} from "./dms.ts";
 
 export type {
   AccountAddress,
@@ -119,9 +131,18 @@ export {
   decodePolicyJson,
   encodePolicyJson,
   policyFromJson,
+  policyHash,
   policyToJson,
 } from "./policy-json.ts";
 
+export { DEFAULT_TELEMETRY_PAGE_SIZE, RPC_MAX_EVENTS_PER_CALL } from "./telemetry.ts";
+export type { GuardEventFilter } from "./telemetry.ts";
+export type {
+  PolicyValidationResult,
+  ContractPolicyRuleId,
+  CONTRACT_POLICY_RULE_IDS,
+  POLICY_RULE_MESSAGES,
+} from "./policy-preflight.ts";
 export type {
   PolicyJson,
   PolicyJsonProtocolRule,
@@ -171,6 +192,7 @@ export {
   INVOKE_ERROR_CAUSES,
   InvokeRetryError,
   invoke,
+  invokeQueueStats,
   RpcTimeoutError,
   topicSymbols,
   type EnforcementOutcome,
@@ -183,22 +205,38 @@ export {
   type InvokeErrorOutcome,
   type InvokeOptions,
   type InvokeOutcome,
-  type InvokePipelineStep,
   type InvokeParams,
+  type InvokeParamsInput,
+  type InvokePendingOutcome,
+  type InvokePipelineStep,
+  type InvokeQueueEvent,
+  type InvokeQueueStats,
   type InvokeRetryAttempt,
+  type InvokeRetryEvent,
   type InvokeRetryMetadata,
   type InvokeStepEvent,
+  type InvokeTiming,
   type RetryableInvokeFailure,
   type SubmissionAcceptedEvent,
 } from "./invoke.ts";
+
+export { resolveRpcServer } from "./transport.ts";
+
+export type {
+  RpcServerTransport,
+  RpcTransportConfig,
+  RpcUrlTransport,
+  WithRpcTransport,
+} from "./transport.ts";
 
 export { TRACE_STEP_NAMES } from "./trace.ts";
 
 export type { TraceStepName, TraceStepStatus } from "./trace.ts";
 
 export {
+  GuardUndeterminedError as PreFlightUndeterminedError,
+  DEFAULT_MAX_CONCURRENT_SIMULATIONS,
   PreFlightInterceptor,
-  PreFlightUndeterminedError,
   preflight,
   preflightBatch,
   validateContractCall,
@@ -213,14 +251,22 @@ export type {
   PreFlightCacheOptions,
   PreFlightCheckOptions,
   PreFlightConfig,
+  PreFlightConfigInput,
   PreFlightDecision,
   PreFlightInterceptorOptions,
+  PreFlightUndeterminedCause,
+  SimulationDiagnostics,
+  SimulationDiagnosticsOptions,
+  WarmCacheOptions,
+  WarmCacheSummary,
 } from "./preflight.ts";
 
 export {
   CostPreChecker,
+  FEE_PERCENTILES,
   STROOPS_PER_XLM,
   describeCostDecision,
+  evaluateFeeCeiling,
   exceedsCeiling,
   feeBreakdown,
   formatFee,
@@ -231,14 +277,22 @@ export {
 
 export type {
   CostDecision,
+  CostDecisionProvenance,
   CostPreCheckConfig,
   CostPreCheckOptions,
   CostPreCheckResult,
   CostProvenance,
+  CostTransactionCheckOptions,
   CostWithDecision,
   FeeBreakdown,
+  FeePercentile,
+  FeeSource,
+  FeeStatsProvider,
+  FeeStatsResponse,
+  HeadroomWarning,
   PolicyContext,
   ResourceBreakdown,
+  TransactionCostProvenance,
   WindowSpendSnapshot,
 } from "./cost.ts";
 
@@ -252,6 +306,7 @@ export {
   InMemoryCursorStore,
   compareCommittedEvents,
   computePollDelay,
+  describeGap,
   describeGuardEvent,
   diagnosticsToEvents,
   guardEventId,
@@ -279,6 +334,7 @@ export {
   type GuardEventRecord,
   type GuardEventStream,
   type GuardTelemetryConfig,
+  type GuardTelemetryInputConfig,
   type GuardTelemetryCoverage,
   type GuardTelemetryCoverageStatus,
   type GuardTelemetryGap,
@@ -297,10 +353,15 @@ export {
 } from "./telemetry.ts";
 
 export {
+  DEFAULT_AUTH_REFRESH_MARGIN_LEDGERS,
+  DEFAULT_WAIT_POLL_INTERVAL_MS,
+  DEFAULT_WAIT_TIMEOUT_MS,
   GUARD_STORAGE_KEYS,
   INCLUSION_FEE,
   SIG_EXPIRATION_LEDGERS,
   assembleFromSimulation,
+  authEntryNeedsRefresh,
+  authEntrySignatureExpiration,
   buildGuardAuthEntry,
   buildInitialEnvelope,
   describeSimulationResources,
@@ -311,34 +372,69 @@ export {
   isStaleLedgerResourceFailure,
   isValidAgentPublicKey,
   keypairAgentSigner,
+  refreshNearExpiryAuthEntries,
   toAgentSigner,
   validateAgentPublicKey,
   verifyAgentSignature,
+  waitForTransaction,
 } from "./tx.ts";
 
 export type {
   AdminSigner,
   AgentSigner,
+  AuthRefreshResult,
   ContractCall,
   GuardCredentialType,
   SimulationOutcome,
   SubmissionResult,
+  WaitForTransactionParams,
+  WaitForTransactionResult,
 } from "./tx.ts";
 
 export {
+  buildTransferCall,
+  buildTransferFromCall,
+  checkTransfer,
+  checkTransferFrom,
+} from "./transfer.ts";
+
+export type { TransferFromRequest, TransferRequest } from "./transfer.ts";
+
+export {
+  DEFAULT_ADMIN_OP_WAIT_TIMEOUT_MS,
   DEFAULT_NETWORK_PASSPHRASE,
   agentPubkeyToScVal,
   buildFreezeCall,
   buildRotateAgentKeyCall,
   buildSetPolicyCall,
   buildUnfreezeCall,
+  isAdminOpOutcome,
+  previewSetPolicy,
   submitFreeze,
   submitRotateAgentKey,
   submitSetPolicy,
   submitUnfreeze,
+  waitForAdminOp,
 } from "./admin.ts";
 
-export type { AdminOpParams, RotateAgentKeyParams, SetPolicyParams } from "./admin.ts";
+export type {
+  AdminInvokeOutcome,
+  AdminOpMetadata,
+  AdminOpName,
+  AdminOpOutcome,
+  AdminOpParams,
+  AdminOpWaitResult,
+  AdminOpWaitStatus,
+  AdminOperation,
+  AdminOutcomeMetadata,
+  PolicyPreview,
+  PolicyPreviewFailure,
+  PolicyPreviewFailureSource,
+  PreviewSetPolicyParams,
+  RotateAgentKeyParams,
+  SetPolicyParams,
+  WaitForAdminOpOptions,
+} from "./admin.ts";
 
 export {
   GUARD_WASM_HASH,
@@ -353,13 +449,21 @@ export {
   HeartbeatBlockedError,
   HeartbeatDryRunError,
   HeartbeatIntervalError,
+  InMemoryHeartbeatStateStore,
+  heartbeat,
   isRetryableHeartbeatFailure,
+  readGuardStatus,
   startHeartbeat,
   submitHeartbeat,
   type HeartbeatBeat,
   type HeartbeatHandle,
+  type HeartbeatLateBeat,
   type HeartbeatOptions,
+  type HeartbeatParams,
+  type HeartbeatResult,
   type HeartbeatRetryOptions,
+  type HeartbeatState,
+  type HeartbeatStateStore,
   type HeartbeatStopOptions,
   type HeartbeatStopResult,
   type HeartbeatSubmission,
@@ -418,30 +522,39 @@ export type {
 // The operator alerting primitive every adapter shares (`onBlocked`).
 // Exported so a consumer can type its sink and build the payload itself.
 export {
+  DEFAULT_ADAPTER_TIMEOUT_MS,
   blockedInfoFor,
   blockedInfoForBatch,
   checkOptionsFor,
   hostAbortSignal,
   mapContractCalls,
   mappingFailureFor,
+  mergeAbortSignals,
   normalizeMappedCall,
   normalizeMappedCalls,
+  runBatchDecisionHook,
   runBlockedHook,
   runDecisionHook,
+  runMappingErrorHook,
 } from "./adapters/shared.ts";
 
 export type {
   BlockedHookLogger,
   GuardAdapterName,
+  GuardBatchDecisionHook,
+  GuardBatchDecisionInfo,
   GuardBlockedHook,
   GuardBlockedInfo,
   GuardCallMapper,
+  GuardMappingErrorHook,
+  GuardMappingErrorInfo,
 } from "./adapters/shared.ts";
 
 // Optional logging. `SILENT_LOGGER` is the default every config resolves to
 // when no logger is supplied: the SDK writes nothing unless a host asks.
 export {
   GUARD_LOG_LEVELS,
+  createRedactingLogger,
   redactLogMeta,
   SILENT_LOGGER,
   resolveLogger,

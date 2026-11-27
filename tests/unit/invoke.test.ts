@@ -25,9 +25,22 @@ import {
   SorobanDataBuilder,
   xdr,
 } from "@stellar/stellar-sdk";
-import { DEFAULT_INVOKE_RETRY_OPTIONS, invoke, InvokeRetryError } from "../../src/invoke.ts";
-import { BroadcastError } from "../../src/tx.ts";
-import { ContractResponseError, SimulationError } from "../../src/errors.ts";
+import {
+  DEFAULT_INVOKE_RETRY_OPTIONS,
+  invoke,
+  invokeQueueStats,
+  InvokeRetryError,
+  type InvokeQueueEvent,
+} from "../../src/invoke.ts";
+import type { InvokeParams } from "../../src/invoke.ts";
+import { BroadcastError, type AgentSigner } from "../../src/tx.ts";
+import {
+  ContractResponseError,
+  FeeCapExceededError,
+  InvalidInputError,
+  SignerTimeoutError,
+  SimulationError,
+} from "../../src/errors.ts";
 import { RpcTimeoutError } from "../../src/invoke.ts";
 import { FakeClock, type Clock } from "../../src/clock.ts";
 import { TRACE_STEP_NAMES, type TraceStepName } from "../../src/trace.ts";
@@ -175,10 +188,7 @@ function createMockServer(options: MockServerOptions = {}) {
   return mock;
 }
 
-function makeParams(
-  server: rpc.Server,
-  overrides: Partial<Parameters<typeof invoke>[0]> = {},
-): Parameters<typeof invoke>[0] {
+function makeParams(server: rpc.Server, overrides: Partial<InvokeParams> = {}): InvokeParams {
   return {
     server,
     source: Keypair.random(),
@@ -788,6 +798,95 @@ describe("invoke sequence reservation", () => {
     assert.deepEqual(sent, ["8", "9"]);
     assert.deepEqual(simulated, ["8", "8", "9", "9"]);
   });
+
+  it("reports queue waiting/acquired in FIFO order and never stalls on a throwing hook", async () => {
+    const source = Keypair.random();
+    let releaseFirst!: () => void;
+    const firstSimulation = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let simulationsStarted = 0;
+    const simulation = {
+      transactionData: new SorobanDataBuilder().setResources(1, 0, 0).build(),
+      minResourceFee: "1",
+      result: { auth: [] },
+    };
+    const server = {
+      getAccount: async () => new Account(source.publicKey(), "7"),
+      getLatestLedger: async () => ({ sequence: 100 }),
+      simulateTransaction: async () => {
+        simulationsStarted += 1;
+        if (simulationsStarted === 1) await firstSimulation;
+        return simulation;
+      },
+      sendTransaction: async () => ({ status: "PENDING", hash: "tx" }),
+      getTransaction: async () => ({
+        status: rpc.Api.GetTransactionStatus.SUCCESS,
+        ledger: 101,
+        events: { contractEventsXdr: [] },
+      }),
+    } as unknown as rpc.Server;
+    const params = {
+      server,
+      source,
+      call: { contract: TOKEN, fn: "transfer", args: [] },
+      networkPassphrase: PASSPHRASE,
+    };
+
+    const events: InvokeQueueEvent[] = [];
+    const onQueue = (event: InvokeQueueEvent) => {
+      events.push(event);
+    };
+    const before = invokeQueueStats(server);
+    const first = invoke({ ...params, onQueue });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const second = invoke({ ...params, onQueue });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    assert.deepEqual(
+      events.map((event) => event.kind),
+      ["waiting", "acquired", "waiting"],
+      "the second call joins the queue while the first is still running",
+    );
+    assert.equal(events[0]?.acquired, false);
+    assert.equal(events[2]?.depth, 1, "the second waiter sees one call ahead of it");
+    assert.equal(events[2]?.acquired, false);
+
+    releaseFirst();
+    const outcomes = await Promise.all([first, second]);
+    assert.deepEqual(
+      outcomes.map((outcome) => outcome.kind),
+      ["allowed", "allowed"],
+    );
+    assert.deepEqual(
+      events.filter((event) => event.kind === "acquired").map((event) => event.source),
+      [source.publicKey(), source.publicKey()],
+      "acquisition events fire in FIFO order",
+    );
+
+    const after = invokeQueueStats(server);
+    assert.equal(after.depth, 0);
+    assert.equal(after.enqueued - before.enqueued, 2);
+    assert.ok(after.totalWaitedMs >= before.totalWaitedMs);
+
+    // A throwing hook is isolated: the queue still grants and the call still runs.
+    const third = await invoke({
+      ...params,
+      onQueue: () => {
+        throw new Error("hook boom");
+      },
+    });
+    assert.equal(third.kind, "allowed");
+    assert.equal(invokeQueueStats(server).depth, 0);
+
+    // Counters live on the server's queue state, not the module: another
+    // server sees none of this run's numbers (no cross-test contamination).
+    assert.deepEqual(
+      invokeQueueStats({} as unknown as rpc.Server),
+      { depth: 0, totalWaitedMs: 0, enqueued: 0 },
+      "a second server starts from zero",
+    );
+  });
 });
 
 /**
@@ -1044,7 +1143,7 @@ describe("invoke() fee-bump retry lifecycle", () => {
       source,
       call: { contract: FEE_BUMP_CONTRACT_ID, fn: "transfer", args: [] },
       networkPassphrase: PASSPHRASE,
-      feeBump: { maxAttempts: 3, feeMultiplier: 2 },
+      feeBump: { maxAttempts: 3, feeMultiplier: 2, initialInclusionFee: "500" },
       pollOptions: FAST_POLL,
     });
 
@@ -1134,6 +1233,57 @@ describe("invoke() fee-bump retry lifecycle", () => {
     // Re-simulation blocked by policy -> halts pipeline immediately without broadcast
     assert.equal(outcome.kind, "blocked");
     assert.equal(sendCalls.length, 1, "must never broadcast if re-simulation is policy-blocked");
+  });
+
+  it("Test 4 — a maxInclusionFee ceiling stops retries before an over-cap broadcast", async () => {
+    const source = Keypair.random();
+    let seq = 100n;
+    const sendCalls: xdr.Transaction[] = [];
+
+    const mockServer = {
+      getAccount: async () => ({ sequenceNumber: () => (seq++).toString() }),
+      getLatestLedger: async () => ({ sequence: 1000 }),
+      simulateTransaction: async () => createSuccessSimulationResponse("500"),
+      sendTransaction: async (tx: xdr.Transaction) => {
+        sendCalls.push(tx);
+        return createMinFeeErrorResponse("hash-attempt-1");
+      },
+      getTransaction: async () => ({
+        status: rpc.Api.GetTransactionStatus.FAILED,
+        ledger: 1001,
+      }),
+    };
+
+    const outcome = await invoke({
+      server: mockServer as unknown as rpc.Server,
+      source,
+      call: { contract: FEE_BUMP_CONTRACT_ID, fn: "transfer", args: [] },
+      networkPassphrase: PASSPHRASE,
+      feeBump: {
+        maxAttempts: 3,
+        feeMultiplier: 2,
+        initialInclusionFee: "500",
+        maxInclusionFee: 700n,
+      },
+      pollOptions: FAST_POLL,
+    });
+
+    // The first attempt (500) is allowed; the 2x bump to 1000 breaches the
+    // ceiling, so it is never broadcast.
+    assert.equal(sendCalls.length, 1);
+    assert.equal(outcome.kind, "error");
+    const capError = outcome.kind === "error" ? outcome.error : undefined;
+    assert.ok(capError instanceof FeeCapExceededError);
+    assert.equal(capError.code, "fee_cap_exceeded");
+    assert.equal(capError.maxFeeCap, 700n);
+    assert.equal(capError.inclusionFeeStroops, 1_000n);
+    assert.match(capError.message, /maxFeeCap 700/, "the ceiling is in the error message");
+    assert.equal(
+      outcome.kind === "error" ? outcome.retry?.maxInclusionFeeStroops : undefined,
+      "700",
+      "the ceiling travels with the retry metadata",
+    );
+    assert.equal(outcome.kind === "error" ? outcome.retry?.outcome : undefined, "error");
   });
 
   it("Regression: happy path without fee bump still broadcasts once and succeeds", async () => {
@@ -1384,6 +1534,16 @@ describe("invoke() option validation", () => {
         overrides: { retry: { random: () => 0.5, jitter: () => 0.5 } },
         field: /retry\.jitter/,
       },
+      {
+        label: "authRefreshMarginLedgers negative",
+        overrides: { authRefreshMarginLedgers: -1 },
+        field: /authRefreshMarginLedgers/,
+      },
+      {
+        label: "authRefreshMarginLedgers fractional",
+        overrides: { authRefreshMarginLedgers: 1.5 },
+        field: /authRefreshMarginLedgers/,
+      },
       { label: "maxRetries negative", overrides: { maxRetries: -1 }, field: /maxRetries/ },
       { label: "maxRetries fractional", overrides: { maxRetries: 1.5 }, field: /maxRetries/ },
       {
@@ -1404,6 +1564,41 @@ describe("invoke() option validation", () => {
       {
         label: "feeBump.initialInclusionFee zero",
         overrides: { feeBump: { initialInclusionFee: 0n } },
+        field: /feeBump\.initialInclusionFee/,
+      },
+      {
+        label: "feeBump.maxInclusionFee zero",
+        overrides: { feeBump: { maxInclusionFee: 0n } },
+        field: /feeBump\.maxInclusionFee/,
+      },
+      {
+        label: "feeBump.maxInclusionFee decimal string",
+        overrides: { feeBump: { maxInclusionFee: "1.5" } },
+        field: /feeBump\.maxInclusionFee/,
+      },
+      {
+        label: "feeBump.maxInclusionFee not above the initial fee",
+        overrides: { feeBump: { initialInclusionFee: 500n, maxInclusionFee: 500n } },
+        field: /feeBump\.maxInclusionFee/,
+      },
+      {
+        label: "feeBump.initialInclusionFee decimal string",
+        overrides: { feeBump: { initialInclusionFee: "1.5" } },
+        field: /feeBump\.initialInclusionFee/,
+      },
+      {
+        label: "feeBump.initialInclusionFee exponent string",
+        overrides: { feeBump: { initialInclusionFee: "5e4" } },
+        field: /feeBump\.initialInclusionFee/,
+      },
+      {
+        label: "feeBump.initialInclusionFee whitespace string",
+        overrides: { feeBump: { initialInclusionFee: " 1" } },
+        field: /feeBump\.initialInclusionFee/,
+      },
+      {
+        label: "feeBump.initialInclusionFee negative string",
+        overrides: { feeBump: { initialInclusionFee: "-1" } },
         field: /feeBump\.initialInclusionFee/,
       },
       { label: "pollAttempts zero", overrides: { pollAttempts: 0 }, field: /pollAttempts/ },
@@ -1439,6 +1634,16 @@ describe("invoke() option validation", () => {
         field: /pollOptions\.pollIntervalMs/,
       },
       { label: "timeoutMs negative", overrides: { timeoutMs: -1 }, field: /timeoutMs/ },
+      {
+        label: "signerTimeoutMs negative",
+        overrides: { signerTimeoutMs: -1 },
+        field: /signerTimeoutMs/,
+      },
+      {
+        label: "signerTimeoutMs NaN",
+        overrides: { signerTimeoutMs: Number.NaN },
+        field: /signerTimeoutMs/,
+      },
       { label: "deadlineMs zero", overrides: { deadlineMs: 0 }, field: /deadlineMs/ },
       {
         label: "deadlineMs infinite",
@@ -1450,7 +1655,15 @@ describe("invoke() option validation", () => {
     for (const testCase of cases) {
       const { server, calls } = createUntouchableServer();
       await assert.rejects(invoke(makeParams(server, testCase.overrides)), (error: unknown) => {
-        assert.ok(error instanceof RangeError, testCase.label);
+        const feeShape =
+          testCase.label.startsWith("feeBump.initialInclusionFee") ||
+          (testCase.label.startsWith("feeBump.maxInclusionFee") &&
+            !testCase.label.includes("not above"));
+        if (feeShape) {
+          assert.ok(error instanceof InvalidInputError, testCase.label);
+        } else {
+          assert.ok(error instanceof RangeError, testCase.label);
+        }
         assert.match(error.message, testCase.field, testCase.label);
         return true;
       });
@@ -2110,5 +2323,285 @@ describe("invoke() malformed simulation resource fee", () => {
     assert.equal(outcome.error.field, "minResourceFee");
     assert.equal(outcome.error.stage, "simulate");
     assert.equal(outcome.fees.totalFeeStroops, 0n);
+  });
+});
+
+// ── A transaction accepted but not confirmed is `pending`, not a failure ────
+
+/**
+ * The submitted-but-unconfirmed case (issue #299).
+ *
+ * When the poll budget runs out before inclusion is confirmed, the transaction
+ * has already been broadcast: it may still land. Reporting that as a failure
+ * invites a rebroadcast, and a rebroadcast risks executing the action twice.
+ * `pending` is the third answer — neither success nor failure — and it carries
+ * the hash so the caller reconciles with `getTransaction` instead of resending.
+ *
+ * The mock drives the real transaction-building, signing and broadcast path;
+ * only the poll response is stubbed, and `pollIntervalMs: 0` keeps the loop's
+ * built-in sleep out of the wall clock.
+ */
+describe("invoke() pending outcome (issue #299)", () => {
+  const HASH = "c".repeat(64);
+  const FAST = { pollAttempts: 2, pollIntervalMs: 0 };
+
+  /** Every poll answers "not yet", so the budget runs out with no answer. */
+  const neverConfirmed = (): unknown => ({
+    status: rpc.Api.GetTransactionStatus.NOT_FOUND,
+  });
+
+  it("returns pending rather than error when inclusion is never confirmed", async () => {
+    const server = createMockServer({
+      send: () => ({ status: "PENDING", hash: HASH }),
+      getTransaction: neverConfirmed,
+    });
+
+    const outcome = await invoke(makeParams(server, FAST));
+
+    assert.equal(outcome.kind, "pending");
+    if (outcome.kind !== "pending") throw new Error("unreachable");
+    // The recovery handle is the whole point: a pending transaction the caller
+    // cannot look up would be indistinguishable from a lost one.
+    assert.equal(outcome.transactionHash, HASH);
+    assert.equal(outcome.submission.hash, HASH);
+    assert.equal(outcome.submission.status, "TIMEOUT");
+    assert.match(outcome.detail, /submitted but unconfirmed after 2 poll attempt\(s\)/);
+    assert.match(outcome.guidance, /Do not rebroadcast/);
+    assert.match(outcome.guidance, new RegExp(HASH));
+  });
+
+  it("does not reclassify the timed-out submission as a post-broadcast rejection", async () => {
+    // A timed-out submission carries a `failure` describing the wait, but that
+    // is not the network rejecting the transaction. Before the `pending` arm a
+    // TIMEOUT fell into the failure branch and surfaced as `error`, which told
+    // a caller to retry a transaction that may already have landed.
+    const server = createMockServer({
+      send: () => ({ status: "PENDING", hash: HASH }),
+      getTransaction: neverConfirmed,
+    });
+
+    const outcome = await invoke(makeParams(server, FAST));
+
+    assert.equal(outcome.kind, "pending");
+    if (outcome.kind !== "pending") throw new Error("unreachable");
+    // The rejection branch would have produced an `error` arm with a typed
+    // error; `pending` carries neither, because nothing was rejected. The
+    // submission's `failure` describes the *wait* — no result code, no XDR —
+    // which is what used to be misread as a post-broadcast rejection.
+    assert.equal("error" in outcome, false, "pending carries no typed error");
+    assert.equal("retryable" in outcome, false, "pending is not a retryable failure");
+    assert.equal(outcome.submission.failure?.resultCode, null, "no result code was decoded");
+    assert.equal(outcome.submission.failure?.resultXdr, null, "no result XDR was decoded");
+    assert.match(
+      outcome.submission.failure?.message ?? "",
+      /timed out waiting for ledger inclusion/,
+    );
+  });
+
+  it('attaches retry metadata with outcome "pending" and no terminal failure', async () => {
+    const server = createMockServer({
+      send: () => ({ status: "PENDING", hash: HASH }),
+      getTransaction: neverConfirmed,
+    });
+
+    const outcome = await invoke(
+      makeParams(server, {
+        ...FAST,
+        retry: {
+          maxAttempts: 3,
+          baseDelayMs: 100,
+          random: () => 0.5,
+          sleep: async () => undefined,
+        },
+      }),
+    );
+
+    assert.equal(outcome.kind, "pending");
+    const metadata = outcome.retry;
+    assert.ok(metadata, "a pending outcome still carries retry metadata");
+    assert.equal(metadata.outcome, "pending");
+    assert.equal(metadata.attempts, 1, "a pending outcome is not itself a retry");
+    assert.equal(metadata.retried, false);
+    assert.equal(metadata.exhausted, false);
+    assert.equal(metadata.terminalFailure, null);
+    assert.equal(metadata.terminalCause, null);
+    assert.deepEqual(metadata.retries, []);
+    assert.deepEqual(Object.keys(metadata).sort(), RETRY_METADATA_KEYS);
+    // The metadata must stay safe to log, exactly like every other outcome's.
+    const serialised = JSON.stringify(metadata);
+    assert.doesNotMatch(serialised, /resultXdr|diagnostic|signature|secret|AAAA/i);
+    // The hash lives on the outcome, never in the log-safe metadata record.
+    assert.doesNotMatch(serialised, new RegExp(HASH));
+  });
+
+  it("keeps publishing the hash through onSubmitted before polling ends pending", async () => {
+    const events: SubmissionAcceptedEvent[] = [];
+    const server = createMockServer({
+      send: () => ({ status: "PENDING", hash: HASH }),
+      getTransaction: neverConfirmed,
+    });
+
+    const outcome = await invoke(
+      makeParams(server, { ...FAST, onSubmitted: (event) => events.push(event) }),
+    );
+
+    assert.deepEqual(events, [{ hash: HASH, status: "PENDING" }]);
+    assert.equal(outcome.kind, "pending");
+    if (outcome.kind !== "pending") throw new Error("unreachable");
+    assert.equal(outcome.transactionHash, HASH);
+  });
+
+  it("still reports allowed when a later poll confirms the transaction", async () => {
+    let polls = 0;
+    const server = createMockServer({
+      send: () => ({ status: "PENDING", hash: HASH }),
+      getTransaction: () => {
+        polls += 1;
+        return polls < 2
+          ? { status: rpc.Api.GetTransactionStatus.NOT_FOUND }
+          : { status: "SUCCESS", ledger: 99 };
+      },
+    });
+
+    const outcome = await invoke(makeParams(server, { pollAttempts: 3, pollIntervalMs: 0 }));
+
+    assert.equal(outcome.kind, "allowed", "confirmation inside the budget is unaffected");
+    assert.equal(polls, 2);
+  });
+
+  it("does not run the pending arm when the deadline expires first", async () => {
+    // A deadline expiry during polling is its own fail-closed outcome
+    // (`RpcTimeoutError`, `deadline: true`), reported before the pending arm is
+    // ever considered. The two must not be conflated.
+    let now = 0;
+    const clock: Clock = {
+      now: () => now,
+      sleep: async (delayMs) => {
+        now += delayMs;
+      },
+    };
+    const server = createMockServer({
+      send: () => ({ status: "PENDING", hash: HASH }),
+      getTransaction: neverConfirmed,
+    });
+
+    const outcome = await invoke(
+      makeParams(server, {
+        deadlineMs: VIRTUAL_DEADLINE_MS,
+        clock,
+        pollOptions: { pollAttempts: 5, pollIntervalMs: VIRTUAL_DEADLINE_MS * 2 },
+      }),
+    );
+
+    const error = expectDeadlineError(outcome);
+    assert.equal(error.deadline, true);
+    assert.equal(outcome.kind, "error");
+    if (outcome.kind !== "error") throw new Error("unreachable");
+    assert.equal(outcome.transactionHash, HASH, "the deadline error keeps the hash");
+  });
+});
+
+describe("invoke signerTimeoutMs (issue #472)", () => {
+  it("does not change a fast signer's dry run", async () => {
+    let signs = 0;
+    const agent: AgentSigner = {
+      publicKey: Keypair.random().publicKey(),
+      signDigest: (digest) => {
+        signs += 1;
+        return Keypair.random().sign(Buffer.from(digest));
+      },
+    };
+    const server = createMockServer();
+
+    const outcome = await invoke(
+      makeParams(server, {
+        dryRun: true,
+        signerTimeoutMs: 1_000,
+        guardAuth: { guard: GUARD, agent },
+      }),
+    );
+
+    assert.equal(outcome.kind, "dry_run");
+    assert.equal(signs, 1);
+    assert.equal(server.sendCount, 0);
+  });
+
+  it("reports a hanging signer as a non-retryable SigningError before broadcast", async () => {
+    const agent: AgentSigner = {
+      publicKey: Keypair.random().publicKey(),
+      signDigest: () => new Promise<Uint8Array>(() => {}),
+    };
+    const server = createMockServer();
+
+    const outcome = await invoke(
+      makeParams(server, {
+        signerTimeoutMs: 5,
+        guardAuth: { guard: GUARD, agent },
+        retry: { maxAttempts: 3, sleep: async () => undefined },
+      }),
+    );
+
+    assert.equal(outcome.kind, "error", "the pipeline resolves to a typed failure");
+    if (outcome.kind !== "error") throw new Error("unreachable");
+    assert.ok(outcome.error instanceof SignerTimeoutError);
+    assert.ok(!(outcome.error instanceof SimulationError));
+    assert.ok(!(outcome.error instanceof RpcTimeoutError));
+    assert.equal(outcome.error.timeoutMs, 5);
+    assert.equal(server.simulationCount, 1, "a signer timeout is never retried");
+    assert.equal(server.sendCount, 0);
+  });
+});
+
+describe("invoke() maxFeeStroops: fail closed before broadcast", () => {
+  it("returns a FeeCapExceededError and makes zero broadcast attempts when over budget", async () => {
+    const server = createMockServer();
+
+    const outcome = await invoke(makeParams(server, { maxFeeStroops: 199n }));
+
+    assert.equal(outcome.kind, "error");
+    if (outcome.kind !== "error") throw new Error("unreachable");
+    assert.ok(outcome.error instanceof FeeCapExceededError);
+    assert.equal(outcome.error.totalFeeStroops, 200n);
+    assert.equal(outcome.error.resourceFeeStroops, 100n);
+    assert.equal(outcome.error.inclusionFeeStroops, 100n);
+    assert.equal(outcome.error.maxFeeCap, 199n);
+    assert.equal(server.sendCount, 0, "nothing may be broadcast");
+    assert.equal(outcome.detail?.includes("nothing was broadcast"), true);
+  });
+
+  it("allows a total exactly at the ceiling", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const server = createMockServer();
+
+    const pending = invoke(makeParams(server, { maxFeeStroops: 200n }));
+    await drainWithMockedTimers(t.mock.timers, pending);
+    const outcome = await pending;
+
+    assert.equal(outcome.kind, "allowed");
+    assert.equal(server.sendCount, 1);
+  });
+
+  it("uses the same comparison for a dry run, without broadcasting", async () => {
+    const server = createMockServer();
+
+    const outcome = await invoke(makeParams(server, { maxFeeStroops: 199n, dryRun: true }));
+
+    assert.equal(outcome.kind, "dry_run");
+    if (outcome.kind !== "dry_run") throw new Error("unreachable");
+    assert.equal(outcome.admissible, false);
+    assert.equal(outcome.verdict, "undetermined");
+    assert.ok(outcome.error instanceof FeeCapExceededError);
+    assert.equal(server.sendCount, 0);
+  });
+
+  it("leaves behaviour unchanged when the option is omitted", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const server = createMockServer();
+
+    const pending = invoke(makeParams(server));
+    await drainWithMockedTimers(t.mock.timers, pending);
+    const outcome = await pending;
+
+    assert.equal(outcome.kind, "allowed");
   });
 });

@@ -15,11 +15,171 @@ function causeOptions(cause: unknown): ErrorOptions | undefined {
   return cause === undefined ? undefined : { cause };
 }
 
+/** The JSON-serializable shape `toJSON()` returns for a guard error. */
+export interface GuardErrorJSON {
+  name: string;
+  message: string;
+  [field: string]: unknown;
+}
+
+/**
+ * Fields that are never copied into a serialized error.
+ *
+ * Diagnostic events, raw events, XDR envelopes and signatures are large and
+ * may contain signed material; a log line is not the place for them. The
+ * check is applied at every depth, so a nested payload (for example
+ * `BroadcastError.failure.resultXdr`) is filtered too.
+ */
+const UNSERIALIZABLE_ERROR_KEYS = new Set([
+  "diagnosticEvents",
+  "diagnosticEventsXdr",
+  "rawEvent",
+  "resultXdr",
+  "envelopeXdr",
+  "resultMetaXdr",
+  "signatures",
+  "signature",
+  "authEntry",
+  "rawArguments",
+]);
+
+const MAX_SERIALIZE_DEPTH = 3;
+
+/** True for an XDR/ScVal-like value, which must never be dumped into a log. */
+function isXdrLike(value: object): boolean {
+  return typeof (value as { toXDR?: unknown }).toXDR === "function";
+}
+
+/**
+ * Convert one error field to a JSON-safe value.
+ *
+ * Bigints become decimal strings (`JSON.stringify` throws on a raw bigint),
+ * nested errors and XDR values are summarized instead of serialized, and
+ * anything past {@link MAX_SERIALIZE_DEPTH} is truncated so a hostile or deeply
+ * nested value cannot expand a log line without bound.
+ */
+function serializeErrorField(value: unknown, depth: number): unknown {
+  if (value === undefined || value === null) return value;
+  const type = typeof value;
+  if (type === "bigint") return (value as bigint).toString();
+  if (type === "string" || type === "number" || type === "boolean") return value;
+  if (type === "function" || type === "symbol") return undefined;
+  if (value instanceof Error) return summarizeCause(value, 0);
+  if (value instanceof Uint8Array) return "[binary omitted]";
+  if (Array.isArray(value)) {
+    if (depth >= MAX_SERIALIZE_DEPTH) return "[truncated]";
+    return value
+      .map((entry) => serializeErrorField(entry, depth + 1))
+      .filter((entry) => entry !== undefined);
+  }
+  if (typeof value === "object") {
+    if (isXdrLike(value)) return "[XDR omitted]";
+    if (depth >= MAX_SERIALIZE_DEPTH) return "[truncated]";
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (UNSERIALIZABLE_ERROR_KEYS.has(key)) continue;
+      const serialized = serializeErrorField(entry, depth + 1);
+      if (serialized !== undefined) out[key] = serialized;
+    }
+    return out;
+  }
+  return String(value);
+}
+
+/**
+ * Summarize a `cause` instead of stringifying it blindly.
+ *
+ * An error keeps its `name`/`message` (and a string/number `code`, when it has
+ * one) but not its stack; a non-error object is reduced to its constructor name
+ * so a request/response object never leaks into a log.
+ */
+function summarizeCause(cause: unknown, depth: number): unknown {
+  if (cause === undefined || cause === null) return cause;
+  if (cause instanceof Error) {
+    const summary: Record<string, unknown> = { name: cause.name, message: cause.message };
+    const code = (cause as { code?: unknown }).code;
+    if (typeof code === "string" || typeof code === "number") summary.code = code;
+    const nested = (cause as { cause?: unknown }).cause;
+    if (depth < 2 && nested !== undefined) summary.cause = summarizeCause(nested, depth + 1);
+    return summary;
+  }
+  const type = typeof cause;
+  if (type === "string" || type === "number" || type === "boolean") return cause;
+  if (type === "bigint") return (cause as bigint).toString();
+  if (type === "object") {
+    const name = (cause as { constructor?: { name?: string } }).constructor?.name;
+    return { type: name && name !== "Object" ? name : "Object" };
+  }
+  return String(cause);
+}
+
+/**
+ * Build the JSON form of an error from its own enumerable fields.
+ *
+ * Shared by both error roots (`GuardError` and `InvalidInputError`), so every
+ * subclass — including ones this file does not know about — serializes its
+ * class-specific fields without a per-class method. `name` is included because
+ * `Error.message` and `stack` are non-enumerable and would otherwise vanish; the
+ * fields a subclass deliberately exposes (e.g. `stage`, `path`, `rule`,
+ * `failures`, `reason`) are copied as-is, minus payloads that must not be
+ * logged.
+ */
+export function guardErrorToJSON(error: Error): GuardErrorJSON {
+  const json: GuardErrorJSON = { name: error.name, message: error.message };
+  for (const [key, value] of Object.entries(error)) {
+    if (key === "name" || key === "message" || key === "cause") continue;
+    if (UNSERIALIZABLE_ERROR_KEYS.has(key)) continue;
+    const serialized = serializeErrorField(value, 0);
+    if (serialized !== undefined) json[key] = serialized;
+  }
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause !== undefined) json.cause = summarizeCause(cause, 0);
+  return json;
+}
+
 /** Base class for every error deliberately produced by this SDK. */
 export class GuardError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = new.target.name;
+  }
+
+  /**
+   * JSON-safe representation for structured loggers.
+   *
+   * `JSON.stringify(error)` normally yields `{}` because `message` is not
+   * enumerable. This returns `name`, `message`, every class-specific field and
+   * a summarized `cause`, while excluding diagnostic events, XDR envelopes and
+   * signatures. Unknown subclasses inherit it, so no logger needs to know each
+   * class.
+   */
+  toJSON(): GuardErrorJSON {
+    return guardErrorToJSON(this);
+  }
+}
+
+/**
+ * Thrown by `assertAllowed` (or an adapter's pre-execution interceptor) when the guard
+ * could not reach a decision (e.g. transport failure, simulation error, missing state).
+ *
+ * Distinct from `GuardBlockedError`: an action that is undetermined was never ruled on
+ * by policy, but must fail closed so an agent is not given an unverified green light.
+ */
+export class GuardUndeterminedError extends GuardError {
+  readonly stage: "preflight" | "submission";
+  readonly detail: string;
+
+  constructor(
+    detailOrMessage: string,
+    options: { stage?: "preflight" | "submission"; detail?: string; cause?: unknown } = {},
+  ) {
+    const message = detailOrMessage.startsWith("stellar-agent-guard could not determine")
+      ? detailOrMessage
+      : `stellar-agent-guard could not determine this action's status\n${detailOrMessage}`;
+    super(message, causeOptions(options.cause));
+    this.name = "GuardUndeterminedError";
+    this.stage = options.stage ?? "preflight";
+    this.detail = options.detail ?? detailOrMessage;
   }
 }
 
@@ -51,14 +211,20 @@ export class InvalidInputError extends TypeError {
       this.detail = detail;
     }
   }
+
+  /** JSON-safe representation; same contract as `GuardError.toJSON()`. */
+  toJSON(): GuardErrorJSON {
+    return guardErrorToJSON(this);
+  }
 }
 
 /**
- * A fee ceiling was not a non-negative `bigint` in stroops.
+ * A fee ceiling violated the legacy bigint-only input contract.
  *
  * Fee ceilings describe a spend policy, not a signed delta: a negative value
- * would make every real quote appear over budget, and routing a `number` or a
- * string through would hide the precision loss the SDK deliberately refuses.
+ * would make every real quote appear over budget, and routing a `number`
+ * through would hide the precision loss the SDK deliberately refuses. Valid
+ * base-10 integer strings are normalized before this error can be thrown.
  * Rejected at the configuration boundary (constructor) and again before a
  * per-call override is used, so neither path can silently become a policy.
  */
@@ -97,6 +263,39 @@ export class SimulationError extends GuardError {
   }
 }
 
+/**
+ * The RPC kept answering HTTP 429 (rate limited) after the bounded retry, so no
+ * simulation ran (issue #40).
+ *
+ * Still fail-closed: it is the `error` of an `undetermined` pre-flight verdict
+ * whose `cause` is `"rate_limited"`, never a refusal and never an approval. The
+ * remedy is operational, not a policy change: lower `maxConcurrentSimulations`,
+ * or raise the RPC's limit (self-hosted RPC).
+ */
+export class RateLimitedError extends SimulationError {
+  /** Machine-readable discriminant; mirrors the verdict's `cause`. */
+  readonly kind = "rate_limited" as const;
+  /** The server's `Retry-After`, in milliseconds, when it sent one. */
+  readonly retryAfterMs: number | null;
+  /** Simulation attempts made, including the first. */
+  readonly attempts: number;
+
+  constructor(options: {
+    stage: SimulationError["stage"];
+    retryAfterMs: number | null;
+    attempts: number;
+    cause?: unknown;
+  }) {
+    super(
+      `the RPC rate-limited the simulation (HTTP 429) on ${options.attempts} attempt(s)` +
+        (options.retryAfterMs !== null ? `; Retry-After ${options.retryAfterMs}ms` : ""),
+      { stage: options.stage, cause: options.cause },
+    );
+    this.retryAfterMs = options.retryAfterMs;
+    this.attempts = options.attempts;
+  }
+}
+
 /** A transaction could not be signed for submission. */
 export class SigningError extends GuardError {
   /** Account/contract whose authorization could not be produced, when known. */
@@ -105,6 +304,70 @@ export class SigningError extends GuardError {
   constructor(message: string, options: { address?: string | null; cause?: unknown } = {}) {
     super(message, causeOptions(options.cause));
     this.address = options.address ?? null;
+  }
+}
+
+/**
+ * An `AgentSigner.signDigest()` call exceeded its per-signer bound (issue #472).
+ *
+ * Extends `SigningError` so existing signing checks still match, but keeps its
+ * own class so a remote-signer stall is distinguishable from a policy refusal,
+ * a broken signer, or the generic `RpcTimeoutError` produced by `deadlineMs`.
+ * Like `RpcTimeoutError`, the bound is local: it stops the SDK from waiting but
+ * cannot cancel work already running inside the host's signer.
+ */
+export class SignerTimeoutError extends SigningError {
+  /** Stable discriminant for callers that branch without `instanceof`. */
+  readonly code = "signer_timeout" as const;
+  /** The bound that fired, in milliseconds. */
+  readonly timeoutMs: number;
+
+  constructor(params: { timeoutMs: number; address?: string | null; cause?: unknown }) {
+    super(`agent signer did not produce a signature within ${params.timeoutMs}ms`, {
+      ...(params.address !== undefined ? { address: params.address } : {}),
+      cause: params.cause,
+    });
+    this.name = "SignerTimeoutError";
+    this.timeoutMs = params.timeoutMs;
+  }
+}
+
+/**
+ * A guard auth entry was close to its signature expiration and could not be
+ * rebuilt and re-signed (issue #422).
+ *
+ * Distinct from a generic `SigningError` because the failure is specifically
+ * about *extending* an entry that the pipeline had already accepted: the
+ * caller's remedy is signer/network health, not the authorization contents,
+ * and nothing was broadcast. `expirationLedger` is the entry's original
+ * (near-expiry) ledger, `currentLedger` the ledger it was compared against and
+ * `marginLedgers` the configured margin that triggered the refresh.
+ */
+export class AuthRefreshError extends SigningError {
+  /** The signature expiration ledger carried by the entry that needed refreshing. */
+  readonly expirationLedger: number | null;
+  /** The ledger sequence the refresh check used as "now"; `null` when it could not be read. */
+  readonly currentLedger: number | null;
+  /** The configured margin, in ledgers, below which an entry is refreshed. */
+  readonly marginLedgers: number;
+
+  constructor(
+    message: string,
+    options: {
+      address?: string | null;
+      expirationLedger?: number | null;
+      currentLedger: number | null;
+      marginLedgers: number;
+      cause?: unknown;
+    },
+  ) {
+    super(message, {
+      ...(options.address !== undefined ? { address: options.address } : {}),
+      ...(options.cause !== undefined ? { cause: options.cause } : {}),
+    });
+    this.expirationLedger = options.expirationLedger ?? null;
+    this.currentLedger = options.currentLedger;
+    this.marginLedgers = options.marginLedgers;
   }
 }
 
@@ -179,6 +442,49 @@ export class BroadcastError extends GuardError {
 
   get error(): BroadcastError {
     return this;
+  }
+}
+
+/** A caller's `maxFeeCap` would be exceeded by the transaction `invoke()` is
+ * about to broadcast.
+ *
+ * Raised as a fail-closed `error` outcome **before** `sendTransaction`, never as
+ * a guard refusal: the guard approved the call and the network priced it, the
+ * caller's own spend ceiling is what stopped it. The breakdown is carried as
+ * exact stroop `bigint`s so an operator can see *which* half grew — a resource
+ * fee spike versus a fee-bump retry's inclusion fee — without parsing text.
+ */
+export class FeeCapExceededError extends GuardError {
+  /** Stable code for consumers that branch on the failure. */
+  readonly code = "fee_cap_exceeded" as const;
+  /** The ceiling supplied as `maxFeeCap`. */
+  readonly maxFeeCap: bigint;
+  /** Simulated resource fee, in stroops. */
+  readonly resourceFeeStroops: bigint;
+  /** Inclusion fee the attempt would have declared, in stroops. */
+  readonly inclusionFeeStroops: bigint;
+  /** `resourceFeeStroops + inclusionFeeStroops`, in stroops. */
+  readonly totalFeeStroops: bigint;
+  /** 0-based pipeline attempt whose price breached the cap. */
+  readonly attempt: number;
+
+  constructor(params: {
+    maxFeeCap: bigint;
+    resourceFeeStroops: bigint;
+    inclusionFeeStroops: bigint;
+    attempt: number;
+  }) {
+    const totalFeeStroops = params.resourceFeeStroops + params.inclusionFeeStroops;
+    super(
+      `fee cap exceeded: total ${totalFeeStroops} stroops ` +
+        `(resource ${params.resourceFeeStroops} + inclusion ${params.inclusionFeeStroops}) ` +
+        `exceeds maxFeeCap ${params.maxFeeCap} stroops; nothing was broadcast`,
+    );
+    this.maxFeeCap = params.maxFeeCap;
+    this.resourceFeeStroops = params.resourceFeeStroops;
+    this.inclusionFeeStroops = params.inclusionFeeStroops;
+    this.totalFeeStroops = totalFeeStroops;
+    this.attempt = params.attempt;
   }
 }
 
