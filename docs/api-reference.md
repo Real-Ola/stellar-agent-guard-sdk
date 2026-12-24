@@ -4,10 +4,40 @@ The Stellar Agent Guard SDK exposes the following public surface. For the narrat
 
 > **0.x API Policy & Deprecations:** During `0.x`, this package adheres to an **additive-only within minor** policy (`0.1.x` releases are additive and fixes only; breaking changes and deprecation removals occur only at minor boundaries like `0.2.0`). For full policy details, deprecation mechanics, and the tracking table, see [`deprecations.md`](deprecations.md). Release process and versioning checklist: [`releasing.md`](releasing.md).
 
+### Public API surface snapshot (issue #718)
+
+Every runtime export and exported type from `.` (`src/index.ts`) and `./fs` (`src/fs.ts`) is pinned with its kind (`class`, `function`, `value`, `enum`, `interface`, `type`) in [`tests/unit/__snapshots__/public-api-surface.json`](../tests/unit/__snapshots__/public-api-surface.json) and enforced by [`tests/unit/exports.test.ts`](../tests/unit/exports.test.ts). Any added, removed, or renamed export fails `npm test` until the snapshot is updated in the same PR so the change appears as a reviewable diff.
+
+To update the snapshot for an intentional public API change (or break at a minor boundary):
+
+```bash
+UPDATE_API_SNAPSHOT=1 node --import tsx --test tests/unit/exports.test.ts
+```
+
+On Windows PowerShell:
+
+```powershell
+$env:UPDATE_API_SNAPSHOT="1"; node --import tsx --test tests/unit/exports.test.ts; Remove-Item Env:UPDATE_API_SNAPSHOT
+```
+
+Then review `git diff tests/unit/__snapshots__/public-api-surface.json` and commit the updated snapshot alongside the change.
+
 ### Policy JSON & schema validation
 
 - `policyToJson(policy)` / `policyFromJson(input)` (aliases `encodePolicyJson` / `decodePolicyJson`) and `POLICY_JSON_VERSION` — lossless JSON representation of a `PolicyConfig` with decimal-string integers, fixed key order and `PolicyDecodeError` paths. See [Policy JSON](api/policy-json.md).
 - `validateGuardPolicyAgainstSchema(policy, schema, options?)`, `POLICY_SCHEMA_PATH`, `SCHEMA_DIALECT`, `SCHEMA_RULE_ID_ANNOTATION`, `SCHEMA_VS_CODE_RULES`, `ruleForKeyword()`, `ruleFromAnnotation()` — schema-driven SPEC §8 validation with the shared rule vocabulary. See [Policy Schema Validation](api/policy-schema.md).
+
+### Node-only filesystem helpers (`stellar-agent-guard-sdk/fs`)
+
+Node-only; never import from the browser-safe root entry. Durability guarantees
+for the cursor store are on [file cursor store durability](fs-durability.md).
+
+- `loadPolicyFromFile(path, options?)` — Read, parse and validate a GuardPolicy JSON file; throws `PolicyFileReadError` (branch on its stable `reason`: `not_found`, `permission_denied`, `is_directory`, `invalid_json`, `io_error`), `PolicyDecodeError` or `PolicyValidationError`.
+- `writePolicyFile(path, policy, options?)` — Atomically write a policy JSON file: validates with `policyToJson()`, writes a temp file in the same directory, fsyncs, applies `mode` before the rename, then renames. Missing parent directories are created only with `{ createDirectories: true }`. Failed writes remove the temp file and leave any existing file intact.
+- `diffPolicyFiles(leftPath, rightPath, options?)` — Load and validate two policy files and return `{ diff, changes, summary }`.
+- `JsonFileCursorStore` — Durable file-backed `CursorStore` keyed by scope. Atomic temp-file-and-rename writes, no `fsync`, one writer per file; see [durability](fs-durability.md).
+- `createJsonLinesWriter(options)` — Append-only JSON Lines sink for guard events with size-based rotation and optional `fsync`.
+- `FileHeartbeatStateStore` — Durable file-backed heartbeat checkpoint store.
 
 Errors: use the [error catalog](errors.md#error-classes) for the class → cause → fix mapping, and [troubleshooting: error classes](troubleshooting.md#error-classes) for symptom-first guidance. Before going live, work through the [production readiness checklist](production-readiness.md).
 
@@ -35,7 +65,7 @@ Every constructor options object has a table (Option | Type | Default | Meaning)
 - `previewSetPolicy({ server, guard, policy, admin? }): Promise<PolicyPreview>` — The required first step before `submitSetPolicy()`. Reads the installed policy (`current: null` when none exists), validates the candidate with the SDK rules (and the contract's read-only `validate_policy` when `admin` is supplied), hashes it, and returns `{ valid, failures, diff, policyHash, current }`. Invalid policies produce `failures` instead of throws; a policy with no changes produces an empty `diff`. Preview never assembles a submission transaction, signs, or broadcasts. An unavailable on-chain validator is best-effort and does not by itself invalidate the preview.
 - `waitForAdminOp(outcome, options): Promise<AdminOpWaitResult>` — The read-only second half of an admin operation. Pass the full submit outcome; it carries the operation name, guard and transaction hash. The waiter polls **only** `server.getTransaction(hash)` (never `sendTransaction`) and returns `confirmed`, `failed`, `pending`, or `undetermined`. `pending` means the budget or `signal` expired without a verdict — not that the operation failed; `undetermined` means an RPC error or an unrecognized status requires out-of-band reconciliation. A non-admin outcome, a dry run, or a submission with no hash fails fast with `InvalidInputError`. `isAdminOpOutcome()` is the public type guard; `DEFAULT_ADMIN_OP_WAIT_TIMEOUT_MS` is 30 000 ms.
 
-  ```ts
+  ```ts no-check: fragment expects submitFreeze from the surrounding example
   const submitted = await submitFreeze({ server, guard, admin });
   if (submitted.kind !== "allowed") throw submitted.error;
 
@@ -55,9 +85,26 @@ Every constructor options object has a table (Option | Type | Default | Meaning)
 - `isRetryableHeartbeatFailure(error): boolean` — True only for the transport failures a bounded retry can plausibly fix: a `BroadcastError`, an `RpcTimeoutError`, a `SimulationError`. A policy refusal and an unclassifiable error are both `false` (issue #340).
 - `DEFAULT_HEARTBEAT_RETRY_OPTIONS` — The retry defaults: `maxAttempts: 1` (retries are opt-in), `baseDelayMs: 250`, `maxDelayMs: 5_000` (issue #340).
 
+#### Admin outcome fields
+
+Every admin submit outcome carries `outcome.admin` (`AdminOutcomeMetadata`), on every outcome arm — including a `pending` wait result, where it still describes the submitting operation. For the decisions these fields feed, follow the [admin incident runbook](admin-incident-runbook.md).
+
+| Field | Presence | Meaning | Safe action when absent |
+| --- | --- | --- | --- |
+| `op` | Always on an admin outcome | The operation submitted: `set_policy`, `freeze`, `unfreeze` or `rotate_agent_key`. | Not absent; if missing, the value is not an admin outcome: stop and reconcile from the transaction hash via the [admin incident runbook](admin-incident-runbook.md). |
+| `guard` | Always on an admin outcome | Contract address of the guard the operation targets. | Not absent; if missing, do not treat the transaction as belonging to the expected guard — reconcile before any follow-up in the [admin incident runbook](admin-incident-runbook.md). |
+| `policyHash` | Only for `set_policy` | Canonical content hash of the submitted policy. | Never infer the policy from another outcome; re-read the installed policy and run the [admin incident runbook](admin-incident-runbook.md#step-0--preview-the-policy-and-dms-state-read-only) preview before acting. |
+| `newAgent` | Only for `rotate_agent_key` | Public `G...` StrKey of the replacement agent key; never a secret or signature. | Do not assume a key rotated; read `AgentPubkey` on-chain as in [admin incident runbook Step 3](admin-incident-runbook.md#step-3--verify-the-rotation-on-chain-read-only). |
+
+For a `pending` outcome from `waitForAdminOp()`, `admin.op`, `admin.guard` and the operation-specific field (`policyHash` or `newAgent`) are the values from the submitting outcome. A `pending` wait is not a failure and not a confirmation: never rebroadcast; look up `transactionHash` instead, as the [admin incident runbook](admin-incident-runbook.md) describes.
+
 #### Operator Runbooks
 
 See the [Agent Key Rotation and Recovery runbook](concepts/custom-account-signing.md#operator-runbook-agent-key-rotation-and-recovery) for procedures to rotate the agent key of a custom account and recover from rotation failures.
+
+#### Heartbeat cadence: grace, interval and jitter
+
+See [Heartbeat cadence: grace, interval and jitter](heartbeat-cadence.md) for the relationship between `dms_grace_secs`, `intervalMs` and worst-case delay, a numeric worked example for a seven-day grace, why retry jitter is bounded, and what happens on a missed beat (linking to the late-beat reporting below).
 
 #### Heartbeat input validation (issue #341)
 
@@ -81,7 +128,7 @@ A rejected `startHeartbeat()` submits nothing and reads no policy.
 
 A failed heartbeat used to wait for the next fixed interval before trying again — so an RPC outage that landed near the grace boundary could freeze an account even after connectivity returned. `retry` adds a bounded, jittered retry:
 
-```ts
+```ts no-check: fragment expects startHeartbeat from the surrounding example
 const hb = await startHeartbeat({
   server,
   guard: GUARD_ID,
@@ -103,7 +150,7 @@ const hb = await startHeartbeat({
 
 `submit(beat, { signal })` receives an `AbortSignal` that `stop()` aborts before it starts waiting. The default stop is still graceful: it waits for the submission promise to settle, so a transport that honours the signal shuts down promptly. A transport that may never settle can be bounded:
 
-```ts
+```ts no-check: fragment expects hb from the surrounding example
 const result = await hb.stop({ timeoutMs: 5_000 });
 // { reason: "completed" | "timeout" | "aborted", settled: boolean,
 //   submission?: HeartbeatSubmission, error?: unknown }
@@ -134,7 +181,7 @@ zeros. Fees are non-negative: a negative `bigint` or signed string throws
 `TypeError` instead of rendering an impossible amount. A ceiling of `0n` is a
 real, maximally strict ceiling; only omitting `maxFeeStroops` disables the check.
 
-```ts
+```ts no-check: fragment expects cost from the surrounding example
 import { formatFee } from "stellar-agent-guard-sdk";
 
 cost.totalFeeStroops;            // 12345n           — stroops (exact, source of truth)
@@ -148,7 +195,7 @@ formatFee(9_999_999n);     // "0.9999999" — largest sub-XLM value
 
 Priced `within_budget` and `over_budget` results may include a `breakdown` parsed from the same Soroban simulation that produced `resourceFeeStroops`:
 
-```ts
+```ts no-check: fragment expects decision from the surrounding example
 if (decision.kind === "within_budget" && decision.breakdown) {
   console.log(decision.breakdown);
   // {
@@ -181,7 +228,7 @@ the approved decision.
 
 `CostPreChecker.checkWithCost()` returns both from a **single** simulation:
 
-```ts
+```ts no-check: fragment expects costChecker from the surrounding example
 const { decision, cost } = await costChecker.checkWithCost(call);
 
 if (decision.kind === "blocked") {
@@ -212,6 +259,7 @@ one-shot form.
 - `policyAddressComparisonKey(address: unknown): string | null` — Returns the canonical comparison key produced by Stellar SDK address parsing for a valid account or contract address. Invalid inputs return `null`; they are not case-folded or normalized into a match.
 - `validatePolicyForEncoding(policy: unknown): PolicyEncodingFailure[]` — Checks that a draft can be represented as the contract's `PolicyConfig` `ScVal` at all, without encoding it or throwing. Each failure carries a dotted `path` into the draft (for example `protocols[1].contract` or `recipient_window_caps[0].cap`), a stable `rule`, and a human-readable `message`; an empty array means `policyToScVal` will accept the draft. This is the form-validation counterpart to `validateGuardPolicy`: it checks wire representability (types, address and symbol syntax, `u64`/`i128` bounds), while `validateGuardPolicy` checks SPEC §8 policy semantics. Use `validateGuardPolicy` before broadcasting and `validatePolicyForEncoding` when the editor needs to explain why encoding itself would fail.
 - `POLICY_RULE_IDS` — Canonical array of policy validation rule identifiers: SPEC §8 rules plus the SDK-specific `integer_out_of_range` wire-representability rule.
+- `POLICY_RULE_REMEDIATIONS` / `policyRuleRemediation(rule, path)` — The exhaustive rule-id-to-guidance map and the helper that names the failing field from a dotted path. Every `PolicyFailure` and `SchemaPolicyFailure` now carries the resulting one-sentence `remediation`; `rule`, `path` and `message` are unchanged. Guidance never interpolates addresses, raw values or messages.
 - `policyToScVal(policy: PolicyConfig): xdr.ScVal` — Encodes a policy as the contract's canonical sorted ScVal struct. The draft is validated **before** any partial `ScVal` is constructed: a field that cannot be represented throws `PolicyEncodeError` carrying every actionable failure path, rather than leaking a low-level `nativeToScVal`/`Address` exception. A `number` is accepted only when it is a safe integer; an unsafe `number` and every numeric string are rejected instead of being silently rounded or coerced, because the contract's caps are `i128`/`u64` and the SDK refuses to narrow them. Valid policies encode byte-for-byte as before.
 - `policyToScVal(policy: PolicyConfig): xdr.ScVal` — Encodes a policy as the contract's canonical sorted ScVal struct. Emits the contract `PolicyConfig` struct's full field set, including `recipient_window_caps`, `blocked_recipients`, the `u32` `protocol_calls_per_window` and the empty `asset_caps` vector, byte-aligned with the contracts repo's shared encode-parity vectors (issue #260); `ProtocolRule` maps carry the per-rule `paused` flag.
 - `decodePolicy(scVal: xdr.ScVal): PolicyConfig` — Strictly decodes `policy()`/set-policy ScVal data, including Option/Vec and numeric normalization.
@@ -221,6 +269,9 @@ one-shot form.
 - `describePolicy(policy: PolicyConfig | null, options?: DescribePolicyOptions): string` — A compact, log-friendly rendering of the policy in force. See [Describing a policy](#describing-a-policy-issue-343).
 - `verifyAgentSignature(publicKey, payload, signature): boolean` — Verify-only Ed25519 check against a strkey or raw 32-byte key.
 - `GuardError`, `SimulationError`, `SigningError`, `BroadcastError`, `PolicyDecodeError`, and `ContractResponseError` — Typed operational failure hierarchy. Invalid input is separate: `InvalidInputError`, `InvalidFeeCeilingError`, and `PolicyEncodeError` extend `TypeError`.
+- `isGuardError(value)` — Never-throwing type predicate that returns true for every exported SDK error class and false for lookalike plain objects. Uses a shared symbol brand rather than prototype identity, so it works across duplicated package copies and realms where `instanceof GuardError` fails; see [when to prefer it](errors.md#checking-an-error-with-isguarderror).
+- `isRetryable(error)` / `isFailClosed(error)` — Advisory, never-throwing predicates backed by an exhaustive registry of every exported error class. `isRetryable()` is true only for the documented stale-ledger, sequence-collision, min-fee and rate-limit classes; `isFailClosed()` is true for `GuardUndeterminedError` and wrapped transport failures, and false for policy blocks. They do not replace narrowing `InvokeOutcome.kind` or checking `retry.exhausted`; see the full [classification table](troubleshooting.md#advisory-error-predicates).
+- `verifyGuardWasm(bytes, expected?)` / `verifyGuardWasmStream(stream, { expected?, chunkSize? })` — Buffered and streaming artifact verification returning the same `{ ok, expected, actual }` shape. The streaming form accepts `AsyncIterable<Uint8Array>` and bounds SDK memory to one chunk plus constant hasher state; the buffered form is a convenience wrapper that holds the whole artifact.
 - `PolicyEncodeError` — A policy draft could not be encoded. It is the pre-submission counterpart to `PolicyDecodeError`: `path`, `field`, and `rule` describe the first failure, while `failures: readonly PolicyEncodingFailure[]` holds **all** of them (with `PolicyEncodingRuleId` values `invalid_type`, `missing_field`, `invalid_address`, `invalid_symbol`, and `integer_out_of_range`) so a policy-editor form can highlight every bad field in one pass. Nothing is encoded when it throws.
 - `decodeCheckResult(raw): CheckResult` — Decodes `Allowed` or `Blocked(reason)`.
 - `decodeAuthDecision(event: SorobanRpc.Api.GetEventsResponse.Event): AuthDecisionEvent | null`
@@ -238,7 +289,7 @@ one-shot form.
 
 A consumer that wants "the last N decisions, right now" — a dashboard panel, an agent status endpoint — can opt into a bounded in-memory window instead of maintaining its own store:
 
-```ts
+```ts no-check: fragment expects server from the surrounding example
 import { GuardTelemetryListener } from "stellar-agent-guard-sdk";
 
 const listener = new GuardTelemetryListener({
@@ -259,7 +310,7 @@ const recentWindow = listener.recent({ fromLedger: 4_700_000 });
 
 `recent()` returns **detached snapshots**, not references into the buffer's own state. The array is new, and so is every event in it: the top-level fields, the decoded `decision`, the decoded `data`, and the opt-in `raw` payload are all copies. A consumer that edits what it was handed cannot change what the listener still retains, and the next `recent()` reports the retained event rather than the consumer's edit.
 
-```ts
+```ts no-check: fragment expects listener from the surrounding example
 const snapshot = listener.recent();
 snapshot[0]!.ledger = 999;                 // the copy
 snapshot[0]!.data = { forged: true };      // the copy
@@ -273,7 +324,7 @@ The copy is structural rather than a re-serialisation: byte arrays are copied, a
 
 When a decoded verdict looks wrong, attach the **undecoded source event** to the SDK bug report. Decoding discards it by default — the raw payload carries XDR `ScVal`s and host-shaped objects, and retaining one per event is a memory decision — so it is opt-in:
 
-```ts
+```ts no-check: fragment expects GuardTelemetryListener from the surrounding example
 // Committed feed: opt in on the listener.
 const listener = new GuardTelemetryListener({ server, guard: GUARD_ID, includeRaw: true });
 
@@ -291,7 +342,7 @@ When `includeRaw` is not set, `raw` is **absent** (undefined) — nothing is ret
 
 #### Reason messages (issue #96)
 
-`reasonMessages` exposes each reason's numeric code and its stable title/body/remediation keys, and `reasonMessagesEn` holds the built-in English text — so a dashboard can render a table, and a consumer can key its own translations, without the SDK taking an i18n dependency:
+`reasonMessages` exposes each reason's numeric code and its stable title/body/remediation keys, and `reasonMessagesEn` holds the built-in English text — so a dashboard can render a table, and a consumer can key its own translations, without the SDK taking an i18n dependency. For the full table of every code, including a concrete trigger and safe next action, see [Reason codes](reason-codes.md).
 
 ```ts
 import { reasonMessages, reasonMessagesEn, explainReason } from "stellar-agent-guard-sdk";
@@ -313,7 +364,7 @@ explainReason("paused", undefined, { paused: "Agent paused by the operator." });
 
 `serializeEvent(event)` gives you one canonical JSON line per event, so a log pipeline gets a stable, diffable record with no logger dependency in the SDK:
 
-```ts
+```ts no-check: fragment expects listener from the surrounding example
 import { serializeEvent } from "stellar-agent-guard-sdk";
 
 for await (const event of listener.watchAll({ diagnostics })) {
@@ -325,7 +376,7 @@ Key order, the drop-`undefined`/keep-`null` policy, and the `bigint`-to-decimal-
 
 For **persisted** records, prefer the versioned envelope so a future schema change is distinguishable from a historical line:
 
-```ts
+```ts no-check: fragment expects logger from the surrounding example
 import { parseEventRecord, serializeEventRecord } from "stellar-agent-guard-sdk";
 
 logger.info(serializeEventRecord(event)); // {"v":1,"event":{…}}
@@ -340,7 +391,7 @@ const { version, event: decoded } = parseEventRecord(storedLine); // version 0 =
 
 `describePolicy(policy)` renders the policy in force as one log-friendly line. The summary is **complete**: it names the constraints that materially change which transfers are allowed — the per-recipient window caps, the blocked recipients, and the active window with its state — so a reader never has to open the policy to learn that it is narrower than the first line suggests.
 
-```ts
+```ts no-check: fragment expects policy from the surrounding example
 import { describePolicy } from "stellar-agent-guard-sdk";
 
 describePolicy(policy);
@@ -355,9 +406,87 @@ describePolicy(policy);
 - **The active window is judged against a moment.** `nowSecs` (a number or a bigint) pins that moment; it defaults to the current time. The state is one of `unbounded` (no window), `scheduled` (not open yet), `active`, or `expired`.
 - An optional constraint that is absent and one that is empty are the same thing — the constraint is not in force — so neither produces a clause. A boundary a `Date` cannot represent is rendered as raw seconds instead of throwing.
 
-```ts
+```ts no-check: fragment expects describePolicy from the surrounding example
 describePolicy(policy, { detail: true, nowSecs: 1_700_000_000 });
 ```
+
+#### Reading a policy diff in review
+
+`formatPolicyDiff()` says what changed. It does not say whether the change gives the agent more authority, and that is the question a reviewer has to answer. Read each line as one of two directions:
+
+- **Widening** — the guard would authorize something it refuses today.
+- **Narrowing** — the guard would refuse something it authorizes today.
+
+> **A widening change needs a second reviewer.** One widening line is enough, however many narrowing lines sit beside it: the directions do not cancel out. When a line's direction is unclear, treat it as widening.
+
+A proposal that looks mixed:
+
+```ts
+import {
+  DEFAULT_GUARD_POLICY,
+  formatPolicyDiff,
+  policyDiff,
+  unsafeAccountAddress,
+  unsafeContractAddress,
+  type ReadonlyPolicyConfig,
+} from "stellar-agent-guard-sdk";
+
+const VENDOR = unsafeAccountAddress("GAOBCRXTCO4ZCBNHALJUMJJ5JDXNOUZ7U6VZJX4UBTXAHQEO66IPU6PH");
+const TREASURY = unsafeAccountAddress("GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H");
+const DEX = unsafeContractAddress("CAJJZT4XH5SWDXNR7MZJCCUBIDAT2KZDDUTZ7OZQEMKCPJGD4P3X4LNU");
+
+const installed: ReadonlyPolicyConfig = {
+  ...DEFAULT_GUARD_POLICY,
+  per_tx_cap: 250n,
+  window_cap: 1_000n,
+  protocols: [{ contract: DEX, fns: ["swap"] }],
+  recipients: [VENDOR],
+  blocked_recipients: [TREASURY],
+};
+const proposed: ReadonlyPolicyConfig = {
+  ...installed,
+  per_tx_cap: 500n,
+  window_cap: 800n,
+  protocols: [{ contract: DEX, fns: null }],
+  recipients: [TREASURY],
+  blocked_recipients: [],
+};
+
+console.log(formatPolicyDiff(policyDiff(installed, proposed)));
+```
+
+It prints exactly:
+
+```text
+~ per_tx_cap: 250 -> 500
+~ window_cap: 1000 -> 800
+~ protocols[0].fns: [swap] -> null
+- recipients[0]: GAOBCRXTCO4ZCBNHALJUMJJ5JDXNOUZ7U6VZJX4UBTXAHQEO66IPU6PH
++ recipients[0]: GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H
+- blocked_recipients[0]: GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H
+```
+
+| Line | Direction | Why |
+| --- | --- | --- |
+| `per_tx_cap: 250 -> 500` | Widening | A single transfer may be twice as large. |
+| `window_cap: 1000 -> 800` | Narrowing | Less can be spent per rolling window. |
+| `protocols[0].fns: [swap] -> null` | Widening | `null` means *any* function on that contract. It is not an empty list. |
+| `- recipients[0]` | Narrowing | An allowlisted recipient is gone. |
+| `+ recipients[0]` | Widening | A new recipient can be paid. |
+| `- blocked_recipients[0]` | Widening | A removal, but of a restriction. |
+
+This proposal needs a second reviewer: four of its six lines widen, even though the window cap went down.
+
+`+` and `-` are not directions. They report the entry's [`PolicyChange`](../src/policy-diff.ts) `kind` (`added`, `removed` or `changed`), so removing a block or a `recipient_window_caps` entry shows as `-` and still widens. `PolicyChange` has no direction field in this version; judge from its `field`, `before` and `after`, whose exact semantics are documented on that type.
+
+Four fields are easy to misread:
+
+- `window_secs`: a **shorter** window widens, because the same `window_cap` is available again sooner.
+- `dms_grace_secs`, `active_until` and `protocol_calls_per_window`: `0` switches the limit off, so a change **to** `0` widens although the number went down.
+- `active_from`: an earlier start widens.
+- `paused`: `true -> false` widens everything the policy allows.
+
+To put the check in front of an operator before submission, `previewSetPolicy()` returns the same `diff` against the policy installed on chain.
 
 #### Freezing a policy without taking ownership (issue #293)
 
@@ -365,7 +494,7 @@ describePolicy(policy, { detail: true, nowSecs: 1_700_000_000 });
 
 **It copies; it does not freeze its input.** The policy object, `assets`, `recipients`, `protocols` (each rule and its `fns` array), `recipient_window_caps` (each entry) and `blocked_recipients` are all copied before they are frozen. The caller's object shares no mutable state with the returned one and can still be edited or reused:
 
-```ts
+```ts no-check: fragment expects PolicyConfig from the surrounding example
 import { freezePolicy, policyToScVal } from "stellar-agent-guard-sdk";
 
 const config = { /* a reusable configuration object */ } satisfies PolicyConfig;

@@ -32,11 +32,16 @@ attempt does not replace the recorded successful scenario evidence below.
 
 **Note** (security/issue-117-feat-telemetry-injectable-transport-custom-rpc, PR #373 for #117): `src/preflight.ts` and `src/invoke.ts` now take the shared `{ server? | url? }` transport config (`src/transport.ts`). The only new code on the enforcement path runs at the public boundary: it resolves the `rpc.Server` (an injected instance verbatim, or `new rpc.Server(url, rpcOptions)`) and throws `InvalidInputError` when both or neither are supplied, before any RPC. Simulation, signing, broadcast and the guard's block/admit decision are unchanged, so the scenario evidence below remains valid. A live re-run was attempted on 2026-10-24 against a freshly deployed instance (`npm run deploy:phase2`). It stopped at `set_policy` with `HostError: Error(Object, UnexpectedSize)`: the Phase-1 WASM does not decode the current `policyToScVal` ABI, which is the redeploy prerequisite recorded above. That deploy also showed `initialize` failing with `txBadAuthExtra` when the same key is both `source` and an `accountSigners` entry, reproduced on `main`; that is out of scope for this PR and is not fixed here. No scenario output from that attempt is recorded here.
 
+**Note** (feat/cost-309-310-fee-ceiling-and-inclusion-fee, PR #393): Adds configurable inclusion fees across `feeBreakdown()`, `CostPreCheckConfig`, `CostPreChecker`, `assembleFromSimulation()`, `buildInitialEnvelope()`, and `invoke()`, plus a pure `evaluateFeeCeiling()` helper. The changes touch `src/tx.ts` and `src/invoke.ts` but only fee estimation/assembly behavior; guard block decisions and enforced simulation outcomes are unchanged. Evidence remains valid.
 **Note** (feat/invoke-fee-cap-batch-deadline-diagnostics-reason-table, PR for #419/#411/#407/#406): `src/invoke.ts` adds an optional `maxFeeStroops` ceiling checked after the enforced simulation and before broadcast (over-budget calls stay local and unbroadcast), and `src/preflight.ts` now enforces `checkBatch()`'s `deadlineMs` as one fail-closed budget and exposes `simulateForDiagnostics()` without producing a verdict. These are local safety and observability bounds around the existing pipeline: the contract-side block/admit decision, the enforced simulation and the signed authorization entry are unchanged, so the five live scenarios recorded below remain valid. No fresh live run was performed for this change.
 
 **Note** (feat/onverdict-cache-provenance-error-tojson, PR for #408/#409/#477): `src/preflight.ts` now reports cache provenance on a pre-flight verdict (`cached`, `observedLedger`, `ageMs`), accepts `forceFresh` to bypass the opt-in cache for one call, and emits each final verdict once to an observability-only `onVerdict` hook (cached, coalesced and fail-closed paths included). The hook is invoked after the verdict is fixed and cannot change it, and caching/`forceFresh` only select whether the existing simulation runs — the contract-side block/admit decision is unchanged. In `src/invoke.ts` the only change is a JSON-safe `toJSON()` on `InvokeRetryError` for structured logging. The five live scenarios recorded below remain the correct proof; no fresh live run was performed for this change.
 
 l**Note** (feat/fs-durability-auth-refresh-and-readme-sweep, PR #539): Adds the durable JSON cursor store and JSONL event writer in `src/fs.ts` (not on the enforcement path), and an auth-entry refresh in `src/invoke.ts`/`src/tx.ts` that rebuilds and re-signs an entry only when its signature expiration is within `authRefreshMarginLedgers` of the ledger read after signing. A comfortable entry keeps its original signature, an entry the contract already refused is never extended, and the refresh runs before the enforced simulation. The contract-side block/admit decision, the enforced simulation and the signed authorization construction are unchanged, so the five live scenarios recorded below remain valid. No fresh live run was performed for this change.
+
+**Note** (feat(invoke)/add-invokemany-for-sequential-multi-call-actions, PR #540 for #425): `src/invoke.ts` adds `invokeMany()` as a sequential orchestration wrapper over `invoke()` (preserving input order, sharing a single `deadlineMs` budget, forwarding `signal` and fee ceilings, and stopping on the first `blocked` outcome by default). Each call still runs through the unchanged `invoke()` pipeline, so the contract-side block/admit decision and the five live scenarios recorded below remain valid. A live `npm run test:integration` run was attempted on 2026-11-26: it matched the Phase 1 artifact identity (`f47919f92e78fdd034836aa61955fc338dd56a218c448c37df1867a8c3da0f63`), deployed the SAC token and guard instance (`CBKSIBZTO6XM7Q7YNDUK3AIWBJAPJJWOCUMAWXCOD4VROTZ3HSMPQQQ2`), and stopped at `initialize` with `txBadAuthExtra` (the pre-existing `main` issue noted above).
+
+**Note** (test/688-689-690-691-transport-semaphore-logger-and-heartbeat, PR #768 for #688/#689/#690/#691): `src/invoke.ts` and `src/preflight.ts` now pass surfaced error text through `redactedErrorMessage()`/`sanitizeSurfacedError()`, so a transport error that carries the RPC URL has its URL credentials scrubbed before it reaches a result detail, a typed cause, or a log line. This is a message-formatting change only: the probe, the enforced simulation, signing, broadcast and the guard's block/admit decision are untouched, and no error is reclassified. The five live scenarios recorded below therefore remain valid. No fresh live run was performed for this change.
 
 ## Instance under test
 
@@ -403,6 +408,39 @@ node scripts/check-doc-links.ts
 The offline checks above passed; they do not substitute for the live-testnet
 scenarios.
 
+## Addendum — 2026-11-23 (PR #522: issues #474, #475, #476, #478)
+
+This PR touches `src/policy.ts` (adds a client-side `remediation` string to each
+`PolicyFailure`; `rule`, `path`, `message`, encoding and decision logic are
+unchanged), so the enforcement-path evidence file is included as required. It
+also adds advisory error predicates, streaming WASM verification and offline
+decode-policy fuzz coverage; none of those change the guard's block/admit
+decision or the signed authorization path.
+
+**The live suite was attempted in default ephemeral mode on 2026-11-23.** It
+verified the pinned WASM identity, deployed an isolated SAC
+(`CDD4WSJ2W3PAFDDPXIQFJZ3Y7ZIKEQODYXZQD3HWVFX6WXCFQEO2FDUE`) and guard
+(`CBS7Z4BHVZ3F3UDO4MCPJOVZUBG4WOYYXCPYEDJRAIOQJR5N7DJMNBV7`), then failed at
+`initialize(admin, agent_pubkey)` with `result=txBadAuthExtra` (transaction
+`a3f1eafad91048993c5835f3c68a7c4838c46d070fa88cd32e0895c50b419248`). This is
+the known pre-existing deployment issue recorded above — the same key is both
+the source and an `accountSigners` entry, reproduced on `main`. **No fresh live
+enforcement transcript is claimed.** A maintainer with a working deployment
+should rerun `npm run test:integration` before merge if desired.
+
+### What did run locally
+
+```text
+npm run format:check
+npm run typecheck
+npm run lint
+npm test
+node scripts/check-enforcement-evidence.ts --check-structure
+```
+
+The offline gates passed. They are useful regression coverage but are not a
+substitute for the Phase-2 live scenarios above.
+
 ## Addendum — 2026-11-25 (PR: invoke queue observability, fee ceiling, preflight warmCache and typed failures; issues #423, #418, #413, #412)
 
 This PR touches `src/invoke.ts` and `src/preflight.ts`:
@@ -491,3 +529,71 @@ node scripts/check-enforcement-evidence.ts --check-structure
 
 The offline checks above passed; they do not substitute for the live-testnet
 scenarios.
+
+
+## Addendum — 2026-12-21 (PR: observer hook payload immutability and rejection isolation; issue #736)
+
+This PR touches `src/invoke.ts` and `src/tx.ts` (in addition to `src/adapters/shared.ts`
+and unit tests):
+
+- `src/invoke.ts`: `emitStep`, `emitRetry`, `emitQueue`, dry-run `onStep`, and
+  `invoke()`'s `onSubmitted` wrapper now pass shallowly frozen copies of their
+  event payloads to consumer hooks and isolate rejected promises returned by
+  async hooks alongside synchronous throws.
+- `src/tx.ts`: `notifySubmitted` now passes a frozen copy of
+  `SubmissionAcceptedEvent` to `onSubmitted` and isolates rejected returned
+  promises so mutating `event.hash` or returning a rejected promise cannot alter
+  polling or the returned `SubmissionResult`.
+- No policy encoding, authorization signing, enforced simulation, or guard
+  admit/block decision logic was modified; the recorded Phase-2 scenarios above
+  remain the contract-side proof for those decisions.
+
+**The live suite was not run for this change.** No funded `.env.phase2`
+credentials were available in this contributor checkout, so
+`npm run test:integration` was not executed and no fresh live enforcement result
+is claimed. A maintainer with `.env.phase2` should run the live suite against
+this branch before merge if desired.
+
+### What did run locally
+
+```text
+npm run typecheck
+npm run check:strict-ratchet
+npm run test:types
+npm run check:docs
+npm run lint
+npm run format:check
+npm test
+npm run test:coverage:floor
+npm run build
+npm run test:browser
+npm run check:doc-links
+node scripts/check-enforcement-evidence.ts --check-structure
+```
+
+The offline checks above passed; they do not substitute for the live-testnet
+scenarios.
+
+## Addendum — 2026-12-22 (PR #754: error predicates and serialization; issues #665, #666, #667, #670)
+
+This PR touches `src/preflight.ts` and `src/invoke.ts` (in addition to `src/errors.ts`, `src/error-predicates.ts`, `src/reasons.ts`, `src/heartbeat.ts`, and `src/index.ts`):
+
+- `src/preflight.ts`: `rateLimitOf()` now calls the exported `parseRetryAfterMs(raw, now)` helper in `src/errors.ts`. The parsing rules are unchanged; the helper only makes the existing `Retry-After` logic testable with a fixed clock.
+- `src/invoke.ts`: brands the `InvokeRetryError` class so `isGuardError()` can recognize it. The error's fields, construction, and `toJSON()` output are unchanged.
+- No policy encoding, authorization signing, enforced simulation, or guard admit/block decision logic was modified; the recorded Phase-2 scenarios above remain the contract-side proof for those decisions.
+
+**The live suite was not run for this change.** No funded `.env.phase2` credentials were available in this contributor checkout, so `npm run test:integration` was not executed and no fresh live enforcement result is claimed. A maintainer with `.env.phase2` should run the live suite against this branch before merge if desired.
+
+### What did run locally
+
+```text
+npm run typecheck
+npm run test:types
+npm run format:check
+npm run lint
+node --import tsx --test tests/unit/errors.test.ts tests/unit/error-predicates.test.ts
+node --import tsx --test --test-name-pattern="concurrency limit and 429|RateLimitedError" tests/unit/preflight.test.ts
+node scripts/check-enforcement-evidence.ts --check-structure
+```
+
+The offline checks above passed; they do not substitute for the live-testnet scenarios.

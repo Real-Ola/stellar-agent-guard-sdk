@@ -82,6 +82,52 @@ const SIG_EXPIRATION_LEDGERS = 10_000;
 export const DEFAULT_AUTH_REFRESH_MARGIN_LEDGERS = 5;
 /** Inclusion fee floor, in stroops, for a single-operation transaction. */
 const INCLUSION_FEE = "100";
+/** Default inclusion fee in stroops as a bigint. */
+export const DEFAULT_INCLUSION_FEE_STROOPS = 100n;
+
+/**
+ * Validate and parse an inclusion fee into a non-negative bigint stroop count.
+ */
+export function parseInclusionFee(fee?: bigint | string | number | null): bigint {
+  if (fee === undefined || fee === null) return DEFAULT_INCLUSION_FEE_STROOPS;
+  if (typeof fee === "bigint") {
+    if (fee < 0n) {
+      throw new InvalidInputError(
+        "inclusionFee",
+        "non_negative",
+        `expected a non-negative inclusion fee in stroops, got ${fee}n`,
+      );
+    }
+    return fee;
+  }
+  if (typeof fee === "number") {
+    if (!Number.isSafeInteger(fee) || fee < 0) {
+      throw new InvalidInputError(
+        "inclusionFee",
+        "non_negative_integer",
+        `expected a non-negative safe integer inclusion fee, got ${fee}`,
+      );
+    }
+    return BigInt(fee);
+  }
+  if (typeof fee === "string") {
+    const trimmed = fee.trim();
+    if (/^\d+$/.test(trimmed)) {
+      return BigInt(trimmed);
+    }
+    throw new InvalidInputError(
+      "inclusionFee",
+      "non_negative_integer",
+      `expected a non-negative base-10 integer inclusion fee string, got ${JSON.stringify(fee)}`,
+    );
+  }
+  throw new InvalidInputError(
+    "inclusionFee",
+    "invalid_type",
+    `expected bigint | string | number, got ${typeof fee}`,
+  );
+}
+
 export const MAX_FEE_STROOPS = 2n ** 64n - 1n;
 
 /** Normalize a caller-provided fee without passing through floating point. */
@@ -1011,10 +1057,20 @@ function notifySubmitted(
   event: SubmissionAcceptedEvent,
 ): void {
   if (!hook) return;
+  const frozen = Object.freeze({ ...event });
+  let result: unknown;
   try {
-    hook(event);
+    result = hook(frozen);
   } catch {
     /* a broken consumer must not break the submission */
+    return;
+  }
+  if (
+    result !== null &&
+    (typeof result === "object" || typeof result === "function") &&
+    typeof (result as { then?: unknown }).then === "function"
+  ) {
+    void Promise.resolve(result as PromiseLike<unknown>).catch(() => undefined);
   }
 }
 

@@ -3,8 +3,8 @@
 <img src="Gemini_Generated_Image_mvimg2mvimg2mvim.jpeg" alt="Stellar Agent Guard" width="700"/>
 </p>
 <p align="center">
-<a href="https://github.com/aigbagbobila/stellar-agent-guard-sdk/actions/workflows/ci.yml">
-<img src="https://github.com/aigbagbobila/stellar-agent-guard-sdk/actions/workflows/ci.yml/badge.svg" alt="CI"/>
+<a href="https://github.com/Stellar-Agent-Guard/stellar-agent-guard-sdk/actions/workflows/ci.yml">
+<img src="https://github.com/Stellar-Agent-Guard/stellar-agent-guard-sdk/actions/workflows/ci.yml/badge.svg" alt="CI"/>
 </a>
 <a href="LICENSE">
 <img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"/>
@@ -25,7 +25,8 @@
 
 An autonomous agent holding a wallet has a single point of failure: one prompt-injection or one buggy loop can drain it. Stellar Agent Guard makes that impossible on-chain — the agent's funds stay in its own smart account, and *every* transaction the account must authorize is intercepted by the contract's `__check_auth` and rejected pre-broadcast unless it satisfies the operator's installed policy: per-transaction spend caps, a rolling-window spend limit, recipient/asset allowlists, protocol allowlists, a pause switch, and a dead-man switch. This SDK provides the integration layer: pre-flight simulation interception, zero-broadcast fee estimation, agent-auth transaction signing, and dual-stream event telemetry for AI agent frameworks (LangChain, ElizaOS).
 
-**Status: Phase 2 complete — and the package is published.** [`stellar-agent-guard-sdk@0.1.1`](https://www.npmjs.com/package/stellar-agent-guard-sdk) is live on the npm registry (`npm install stellar-agent-guard-sdk`). All five enforcement scenarios were proven against live Stellar testnet (protocol 28) with real contract IDs, transaction hashes, and diagnostic events — evidence is recorded in [`tests/fixtures/integration-evidence.md`](tests/fixtures/integration-evidence.md). Phase 2 code is merged into `main` with green CI (`ci` status check). For historical release notes and publish pipeline reconciliation, see [`docs/publishing-history.md`](docs/publishing-history.md).
+<!-- Version inventory (issue #705): current package version is stamped in this status paragraph, the 60-second quickstart install command, and the Installation install command. The v0.2.0+ headings and 0.x policy references describe compatibility boundaries, not the current package version. tests/unit/quickstart-snippet.test.ts checks all current-version stamps against package.json. -->
+**Status: Phase 2 complete — and the package is published.** [`stellar-agent-guard-sdk@0.1.1`](https://www.npmjs.com/package/stellar-agent-guard-sdk) is live on the npm registry (`npm install stellar-agent-guard-sdk@0.1.1`). All five enforcement scenarios were proven against live Stellar testnet (protocol 28) with real contract IDs, transaction hashes, and diagnostic events — evidence is recorded in [`tests/fixtures/integration-evidence.md`](tests/fixtures/integration-evidence.md). Phase 2 code is merged into `main` with green CI (`ci` status check). For historical release notes and publish pipeline reconciliation, see [`docs/publishing-history.md`](docs/publishing-history.md).
 
 ## 🎯 What makes this different
 
@@ -36,7 +37,7 @@ Enforcement happens **inside the account itself**, via Soroban's native Custom A
 - **In-process simulation pricing**: `CostPreChecker` computes network resource and inclusion fees directly from the enforced simulation, avoiding dependencies on external profiling tools.
 - **Framework middleware**: Plug-and-play middleware for LangChain and validators for ElizaOS halt execution before external tool calls run.
 
-> ⚠️ **Disclaimer:** This is unaudited security tooling that gates real fund access. Do not deploy to mainnet without an independent audit. See the contracts repo's [SECURITY.md](https://github.com/aigbagbobila/stellar-agent-guard-contracts/blob/main/SECURITY.md).
+> ⚠️ **Disclaimer:** This is unaudited security tooling that gates real fund access. Do not deploy to mainnet without an independent audit. See the contracts repo's [SECURITY.md](https://github.com/Stellar-Agent-Guard/stellar-agent-guard-contracts/blob/main/SECURITY.md).
 
 ## What it does
 
@@ -80,7 +81,7 @@ transfer that violates its per-transaction cap, and print the verdict. Pre-fligh
 is read-only — it broadcasts nothing and pays no network fee.
 
 ```bash
-npm install stellar-agent-guard-sdk
+npm install stellar-agent-guard-sdk@0.1.1
 set -a; . ./.env.phase2; set +a   # agent + funded source secrets
 npx tsx quickstart.ts
 ```
@@ -176,7 +177,7 @@ integrating.
 ### Installation
 
 ```bash
-npm install stellar-agent-guard-sdk
+npm install stellar-agent-guard-sdk@0.1.1
 ```
 
 > **Module Format & Environment Note:**
@@ -200,7 +201,7 @@ targets, plus the environments that are explicitly unsupported — is in
 *(Or build locally from source with Node 24+)*
 
 ```bash
-git clone https://github.com/aigbagbobila/stellar-agent-guard-sdk.git
+git clone https://github.com/Stellar-Agent-Guard/stellar-agent-guard-sdk.git
 cd stellar-agent-guard-sdk
 npm ci
 npm run build
@@ -299,7 +300,7 @@ This version introduces **branded types** to distinguish contract addresses (C..
 
 **Type Guards:**
 
-```ts
+```ts no-check: fragment expects userInput from the surrounding example
 import {
   isContractAddress,    // Validates C... addresses
   isAccountAddress,     // Validates G... addresses
@@ -321,7 +322,7 @@ This version introduces **branded types** to distinguish contract addresses (C..
 
 **Type Guards:**
 
-```ts
+```ts no-check: fragment expects userInput from the surrounding example
 import { 
   isContractAddress,    // Validates C... addresses
   isAccountAddress,     // Validates G... addresses
@@ -351,7 +352,7 @@ Pre-flight policy interception makes an intentional asymmetric distinction betwe
 | Pre-flight verdict / condition | `check(call)` outcome | `assertAllowed(call)` outcome | Notes |
 | :--- | :--- | :--- | :--- |
 | **Admissible** | Returns `{ allowed: true, kind: "admissible", ... }` | Returns `PreFlightDecision & { allowed: true }` | Green light; tool/call permitted. |
-| **Blocked** (`reason`) | Returns `{ allowed: false, kind: "blocked", reason, ... }` | Throws `GuardBlockedError` | Policy refusal (cap, recipient, pause, etc.); inspect `.reason`, `.code`, `.call`. |
+| **Blocked** (`reason`) | Returns `{ allowed: false, kind: "blocked", reason, ... }` | Throws `GuardBlockedError` | Policy refusal or account-state refusal; inspect `.reason`, `.code`, `.call`. See [Reason codes](docs/reason-codes.md). |
 | **Undetermined** | Returns `{ allowed: false, kind: "undetermined", detail, error? }` | Throws `GuardUndeterminedError` | Fail-closed: guard could not evaluate (e.g. unpriceable fee); underlying `.cause` preserved. |
 | **Transport / Network Error** (generic `Error`) | Returns `{ allowed: false, kind: "undetermined", ... }` | Throws `GuardUndeterminedError` | Raw transport error never escapes; wrapped with original error preserved on `.cause`. |
 | **Invalid Input** (malformed call) | Throws `InvalidInputError` | Throws `InvalidInputError` | Programmer error: synchronous validation failure, zero RPC round-trips. |
@@ -371,7 +372,7 @@ Each one is spelled out, with the implementing function, the test that pins it, 
 `PreFlightInterceptor` always performs a fresh simulation by default. For agent
 loops that repeatedly check the same call, caching can be enabled explicitly:
 
-```ts
+```ts no-check: fragment expects PreFlightInterceptor from the surrounding example
 const interceptor = new PreFlightInterceptor({
   server,
   networkPassphrase,
@@ -416,7 +417,7 @@ account-state changes.
 
 ### Cost Pre-Checking with Policy Context
 
-```ts
+```ts no-check: fragment expects interceptor from the surrounding example
 import { CostPreChecker } from "stellar-agent-guard-sdk";
 
 const checker = new CostPreChecker({
@@ -461,18 +462,39 @@ Supplying both, or neither, throws `InvalidInputError` (a `TypeError`, rules
 before any RPC. A telemetry listener used only for local state (counters,
 `recent()`, no `guard`) needs no transport.
 
+**HTTPS is required for `url`.** A URL must be an absolute `http://` or
+`https://` URL (rule `http-or-https-required`). Plain HTTP is allowed only for
+`localhost`, `127.0.0.1` and `[::1]` — the SDK then passes `allowHttp: true` to
+`rpc.Server` so local development works without extra options. Any other HTTP
+host fails at construction with rule `https-required-for-remote-rpc`: credentials
+and signed envelopes must not travel in plaintext. For a trusted non-local host
+(for example a container name on a private network), opt out explicitly with
+`allowInsecureHttp: true`; any other value (including `false` or a truthy string)
+is rejected with rule `exactly-true`. Injected `server` instances are used
+verbatim — configure their transport before passing them in.
+
 ```ts
 import { rpc } from "@stellar/stellar-sdk";
-import { PreFlightInterceptor } from "stellar-agent-guard-sdk";
+import { PreFlightInterceptor, type PreFlightInterceptorOptions } from "stellar-agent-guard-sdk";
+
+declare const config: Pick<PreFlightInterceptorOptions, "networkPassphrase" | "guard" | "agent" | "source">;
 
 // Proxy / auth setup happens *before* the Server is constructed, then it is passed in.
 const server = new rpc.Server("https://rpc.example.com", {
   headers: { Authorization: `Bearer ${process.env.RPC_TOKEN}` },
 });
-const guard = new PreFlightInterceptor({ server, networkPassphrase, guard, agent, source });
+const guard = new PreFlightInterceptor({ ...config, server });
 
 // Or let the SDK build it from a URL:
-const guard2 = new PreFlightInterceptor({ url: "https://soroban-testnet.stellar.org", networkPassphrase, guard, agent, source });
+const guard2 = new PreFlightInterceptor({ ...config, url: "https://soroban-testnet.stellar.org" });
+
+// Plain HTTP is local-only unless the operator opts out explicitly:
+const local = new PreFlightInterceptor({ ...config, url: "http://localhost:8000" });
+const privateContainer = new PreFlightInterceptor({
+  ...config,
+  url: "http://soroban-rpc:8000",
+  allowInsecureHttp: true,
+});
 ```
 
 What `@stellar/stellar-sdk` 17 supports (from `lib/esm/rpc/server.d.ts`, 17.0.1):
@@ -497,7 +519,7 @@ Time-dependent operations (cache TTL, transaction polling) support optional `Clo
 
 **For tests**, use `FakeClock` to control time:
 
-```ts
+```ts no-check: test runner and fixture setup omitted
 import { FakeClock, PreFlightInterceptor } from "stellar-agent-guard-sdk";
 
 test("cache entry expires", async () => {
@@ -538,7 +560,7 @@ exactly as before — the hook is pure observability and writes nothing itself
 (what you do with the events is up to you; for the SDK's own diagnostics see
 [Optional logging](#optional-logging-the-sdk-is-silent-unless-you-ask)):
 
-```ts
+```ts no-check: fragment expects invoke from the surrounding example
 const outcome = await invoke({
   server,
   source,
@@ -573,7 +595,7 @@ identical stage names.
 
 The LangChain adapter exposes the same capability:
 
-```ts
+```ts no-check: fragment expects createLangChainGuardMiddleware from the surrounding example
 const middleware = createLangChainGuardMiddleware({
   interceptor,
   toContractCall: (request) => (/* ... */),
@@ -601,7 +623,7 @@ config that has a decision point — `PreFlightInterceptor`, `CostPreChecker`,
 logger. Each call gets a complete message plus optional structured detail, so a
 logger that ignores the detail still reads well:
 
-```ts
+```ts no-check: fragment expects server from the surrounding example
 import { PreFlightInterceptor } from "stellar-agent-guard-sdk";
 
 const interceptor = new PreFlightInterceptor({
@@ -633,7 +655,7 @@ When deploying fleets of hundreds or thousands of autonomous agents derived from
 
 `GuardTelemetryListener.watch()` defaults to `jitter: 'full'`, which uniformly randomizes each poll delay in `[intervalMs * (1 - j), intervalMs]` with `j = 0.2` (a 20% variance window). This breaks lockstep fleet synchronization while keeping polling responsive and bounded. Deterministic fixed interval cadence can be restored when needed by specifying `jitter: 'none'`.
 
-```ts
+```ts no-check: fragment expects listener from the surrounding example
 // Follow event telemetry with full jitter (default)
 for await (const events of listener.watch({
   pollIntervalMs: 5_000,
@@ -655,7 +677,7 @@ instead of letting the stream race ahead with pages nobody has consumed — no
 unbounded memory growth, no unconsumed rate-limit burn. A consumer that stops
 pulling stops the fetches once the bound is reached.
 
-```ts
+```ts no-check: fragment expects listener from the surrounding example
 for await (const events of listener.watch({
   maxBufferedPages: 0, // strict consumer-paced polling: one page fetched per pull
 })) {
@@ -680,7 +702,7 @@ poll, and during the delay between polls. The default delay's timer is cleared
 on abort, so a stopped listener leaves no open handle behind for a Node process
 or a test suite to hang on.
 
-```ts
+```ts no-check: fragment expects listener from the surrounding example
 const controller = new AbortController();
 for await (const events of listener.watch({ signal: controller.signal })) {
   handle(events);
@@ -749,7 +771,7 @@ questions:
 | `checkBatch()` | `undetermined` verdicts for the call in flight and for every call that never started; the completed verdicts keep their own kind |
 | `invoke()` | `invoke`'s `error` **outcome** (`outcome.error instanceof RpcTimeoutError`) — the pipeline never reached broadcast |
 
-```ts
+```ts no-check: fragment expects interceptor from the surrounding example
 const decision = await interceptor.check(call, { timeoutMs: 5_000 });
 if (decision.kind === "undetermined" && decision.error instanceof RpcTimeoutError) {
   // Fail closed: the guard could not be reached in time.
@@ -781,7 +803,7 @@ Plug-and-play middleware intercepts agent actions before tools are executed:
 
 A refusal is visible to the agent (its tool result says so), but not to the human watching dashboards — telemetry is a separate opt-in. Every adapter takes an optional `onBlocked` callback that fires once per halt, so a refusal can be wired to a webhook, log, or alert channel:
 
-```ts
+```ts no-check: fragment expects createLangChainGuardMiddleware from the surrounding example
 const middleware = createLangChainGuardMiddleware({
   interceptor,
   toContractCall,
@@ -799,7 +821,7 @@ A guard refusal and a broken mapper both halt, but they are not the same event. 
 
 A tool that performs several guarded contract calls can map the whole action with the additive `toContractCalls` mapper instead of `toContractCall`. The complete ordered batch is checked before the handler runs; if any call is blocked or undetermined, the action is refused and no handler side effect occurs (all-or-nothing). `onDecision` receives every per-call verdict in order, and a batch halt's `onBlocked` payload also carries `calls` and `verdicts`:
 
-```ts
+```ts no-check: fragment expects createLangChainGuardMiddleware from the surrounding example
 const middleware = createLangChainGuardMiddleware({
   interceptor,
   toContractCalls: (request) => [approveCall, swapCall],
@@ -816,7 +838,7 @@ const middleware = createLangChainGuardMiddleware({
 
 Rather than re-typing a policy literal, start from the SDK's frozen, deny-all baseline and add only what your agent needs:
 
-```ts
+```ts no-check: fragment expects TOKEN from the surrounding example
 import { DEFAULT_GUARD_POLICY, policyToScVal, validateGuardPolicy, type ReadonlyPolicyConfig } from "stellar-agent-guard-sdk";
 
 const policy: ReadonlyPolicyConfig = {
@@ -846,6 +868,7 @@ Unlike fail-fast validators, `validateGuardPolicy` returns **all** failures at o
 
 ```ts
 import {
+  unsafeAccountAddress,
   validateGuardPolicy,
   type PolicyConfig,
   type PolicyFailure,
@@ -857,7 +880,7 @@ const draftPolicy: PolicyConfig = {
   window_cap: 50_000n,
   assets: [],              // Empty assets vector is a no-op
   protocols: [],
-  recipients: ["GAOBCRXTCO4ZCBNHALJUMJJ5JDXNOUZ7U6VZJX4UBTXAHQEO66IPU6PH"],
+  recipients: [unsafeAccountAddress("GAOBCRXTCO4ZCBNHALJUMJJ5JDXNOUZ7U6VZJX4UBTXAHQEO66IPU6PH")],
   allow_any_recipient: false,
   active_from: 1000n,
   active_until: 500n,      // Inverted active window (active_until <= active_from)
@@ -871,13 +894,19 @@ const failures: PolicyFailure[] = validateGuardPolicy(draftPolicy, {
 
 if (failures.length > 0) {
   for (const failure of failures) {
-    console.error(`[${failure.rule}] at ${failure.field}: ${failure.message}`);
+    console.error(`[${failure.rule}] at ${failure.path}: ${failure.message}`);
+    console.error(`Fix: ${failure.remediation}`);
   }
   // Safe-exit before encode or broadcast
 } else {
   // Proceed with policyToScVal(draftPolicy) and broadcast
 }
 ```
+
+Every failure also carries a one-sentence `remediation` derived from its stable
+`rule` id and field path, so a form can show the fix without a lookup table.
+`rule`, `path` and `message` are unchanged; the map is exported as
+`POLICY_RULE_REMEDIATIONS` with the helper `policyRuleRemediation(rule, path)`.
 
 #### Loading a policy from a JSON file (Node only)
 
@@ -909,7 +938,7 @@ try {
 
 The same `stellar-agent-guard-sdk/fs` subpath ships two durable sinks for the telemetry listener, so a restart does not re-read from the caller's start ledger and an audit trail does not need custom file plumbing:
 
-```ts
+```ts no-check: fragment expects server from the surrounding example
 import { GuardTelemetryListener } from "stellar-agent-guard-sdk";
 import { JsonFileCursorStore, createJsonLinesWriter } from "stellar-agent-guard-sdk/fs";
 
@@ -944,6 +973,8 @@ wrongly typed fields with a path-bearing `PolicyDecodeError`.
 import {
   decodePolicy,
   policyToScVal,
+  unsafeAccountAddress,
+  unsafeContractAddress,
   type PolicyConfig,
 } from "stellar-agent-guard-sdk";
 
@@ -951,14 +982,14 @@ const policy: PolicyConfig = {
   per_tx_cap: 1_000n,
   window_secs: 60n,
   window_cap: 150n,
-  assets: ["CDCYDGBGS5AZ5BZS6XY2SK2PHJHSOEGTN3N4INCK34KF6GU2BGC7Z6MB"],
+  assets: [unsafeContractAddress("CDCYDGBGS5AZ5BZS6XY2SK2PHJHSOEGTN3N4INCK34KF6GU2BGC7Z6MB")],
   protocols: [
     {
-      contract: "CDCYDGBGS5AZ5BZS6XY2SK2PHJHSOEGTN3N4INCK34KF6GU2BGC7Z6MB",
+      contract: unsafeContractAddress("CDCYDGBGS5AZ5BZS6XY2SK2PHJHSOEGTN3N4INCK34KF6GU2BGC7Z6MB"),
       fns: ["transfer"],
     },
   ],
-  recipients: ["GAOBCRXTCO4ZCBNHALJUMJJ5JDXNOUZ7U6VZJX4UBTXAHQEO66IPU6PH"],
+  recipients: [unsafeAccountAddress("GAOBCRXTCO4ZCBNHALJUMJJ5JDXNOUZ7U6VZJX4UBTXAHQEO66IPU6PH")],
   allow_any_recipient: false,
   active_from: 0n,
   active_until: 0n,
@@ -984,7 +1015,7 @@ then returns the verdict, diagnostics, network-derived fees, and per-stage timin
 stops before final transaction assembly and cannot call `sendTransaction`, so its result
 has no transaction hash or submission object.
 
-```ts
+```ts no-check: fragment expects server from the surrounding example
 import { invoke } from "stellar-agent-guard-sdk";
 
 const debug = await invoke({
@@ -1051,7 +1082,7 @@ An agent firing dozens of tool calls at once used to open dozens of simultaneous
 - `maxConcurrentSimulations` (default **4**) caps simulations in flight; the rest queue first-in first-out, and the queue wait counts toward each check's `signal` / `timeoutMs`.
 - A 429 waits **once** (the server's `Retry-After` when sent, else `rateLimit.backoffMs`, default 500 ms, never more than `rateLimit.maxBackoffMs`, default 5 s) and retries once. If it is limited again the verdict is `undetermined` with `cause: "rate_limited"` and a `RateLimitedError`.
 
-```ts
+```ts no-check: fragment expects PreFlightInterceptor from the surrounding example
 const interceptor = new PreFlightInterceptor({
   // …
   maxConcurrentSimulations: 2, // public RPC with a tight limit: lower it
@@ -1071,7 +1102,7 @@ class to its stage, meaning, retry and fail-closed behaviour, and first fix.
 `invoke()` remains result-oriented: inspect `outcome.error` with `instanceof`
 when `outcome.kind === "error"`.
 
-```ts
+```ts no-check: fragment expects outcome from the surrounding example
 import {
   BroadcastError,
   GuardError,
@@ -1091,6 +1122,14 @@ if (outcome.kind === "error") {
   }
 }
 ```
+
+For a quick advisory check, `isRetryable(error)` and `isFailClosed(error)` classify
+any value without throwing. They cover the documented stale-ledger,
+sequence-collision, min-fee and rate-limit retryable classes, and treat
+`GuardUndeterminedError` plus wrapped transport failures as fail-closed while
+never classifying a policy block that way. They do **not** replace narrowing
+`outcome.kind` or checking `retry.exhausted`; the full table is in
+[the troubleshooting error-class catalog](docs/troubleshooting.md#advisory-error-predicates).
 
 A pipeline stage that throws — a dropped RPC connection, say — is reported the same way:
 as `kind: "error"` carrying the original error as the typed error's `cause`, never as a
@@ -1114,7 +1153,7 @@ documented above. Non-dry-run callers keep their existing outcome shapes.
 
 The SDK signs and submits the guard's `heartbeat()` itself — the same custom-account authorization path `invoke()` uses — so a TypeScript agent needs no separate tool for its one routine action. This is the primary path; the contracts repo's `agent-tx` Rust binary remains a CLI alternative.
 
-```ts
+```ts no-check: fragment expects server from the surrounding example
 import { heartbeat, HeartbeatBlockedError } from "stellar-agent-guard-sdk";
 
 try {
@@ -1135,7 +1174,7 @@ try {
 
 An agent that stops heartbeating freezes. `startHeartbeat` schedules the `heartbeat()` calls and makes the failure modes visible instead of silent — an ad-hoc `setTimeout` loop drops a beat on an event-loop stall and turns an RPC blip into an unhandled rejection.
 
-```ts
+```ts no-check: fragment expects server from the surrounding example
 import { startHeartbeat } from "stellar-agent-guard-sdk";
 
 const hb = await startHeartbeat({
@@ -1166,7 +1205,7 @@ if (!stop.settled) logger.warn(`heartbeat stop ${stop.reason}`);
 
 A failed heartbeat used to wait for the next fixed interval, so an RPC outage that landed near the grace boundary could freeze the account even after connectivity returned. `retry` adds a bounded, jittered recovery:
 
-```ts
+```ts no-check: fragment expects startHeartbeat from the surrounding example
 const hb = await startHeartbeat({
   server,
   guard: GUARD_ID,
@@ -1370,7 +1409,7 @@ source of truth, and it is what a `maxFeeStroops` ceiling is compared against.
 money-adjacent output in a security tool is not acceptable) and with no trailing
 zeros:
 
-```ts
+```ts no-check: fragment expects server from the surrounding example
 import { startHeartbeat } from "stellar-agent-guard-sdk";
 
 const hb = await startHeartbeat({
@@ -1401,7 +1440,7 @@ if (!stop.settled) logger.warn(`heartbeat stop ${stop.reason}`);
 
 A failed heartbeat used to wait for the next fixed interval, so an RPC outage that landed near the grace boundary could freeze the account even after connectivity returned. `retry` adds a bounded, jittered recovery:
 
-```ts
+```ts no-check: fragment expects startHeartbeat from the surrounding example
 const hb = await startHeartbeat({
   server,
   guard: GUARD_ID,
@@ -1465,7 +1504,7 @@ one-shot form.
 
 A consumer that wants "the last N decisions, right now" — a dashboard panel, an agent status endpoint — can opt into a bounded in-memory window instead of maintaining its own store:
 
-```ts
+```ts no-check: fragment expects server from the surrounding example
 import { GuardTelemetryListener } from "stellar-agent-guard-sdk";
 
 const listener = new GuardTelemetryListener({
@@ -1490,7 +1529,7 @@ What it returns is a **detached snapshot**: the array, the events in it, their d
 
 When a decoded verdict looks wrong, attach the **undecoded source event** to the SDK bug report. Decoding discards it by default — the raw payload carries XDR `ScVal`s and host-shaped objects, and retaining one per event is a memory decision — so it is opt-in:
 
-```ts
+```ts no-check: fragment expects GuardTelemetryListener from the surrounding example
 // Committed feed: opt in on the listener.
 const listener = new GuardTelemetryListener({ server, guard: GUARD_ID, includeRaw: true });
 
@@ -1530,7 +1569,7 @@ explainReason("paused", undefined, { paused: "Agent paused by the operator." });
 
 `serializeEvent(event)` gives you one canonical JSON line per event, so a log pipeline gets a stable, diffable record with no logger dependency in the SDK:
 
-```ts
+```ts no-check: fragment expects listener from the surrounding example
 import { serializeEvent } from "stellar-agent-guard-sdk";
 
 for await (const event of listener.watchAll({ diagnostics })) {
@@ -1572,9 +1611,9 @@ Stellar Agent Guard operates across three dedicated repositories:
 
 | Repository | Role | Documentation |
 |---|---|---|
-| [**stellar-agent-guard-contracts**](https://github.com/aigbagbobila/stellar-agent-guard-contracts) | Soroban smart contracts implementing Custom Account Abstraction and spending policy firewall | [GitBook Docs](https://soroban-cost-estimator.gitbook.io/stellar-agent-guard-contracts/) |
-| [**stellar-agent-guard-sdk**](https://github.com/aigbagbobila/stellar-agent-guard-sdk) (this repo) | TypeScript SDK for pre-flight interception, simulation pricing, and AI agent framework integration | [GitHub](https://github.com/aigbagbobila/stellar-agent-guard-sdk) |
-| [**stellar-agent-guard-dashboard**](https://github.com/aigbagbobila/stellar-agent-guard-dashboard) | Client-side operator dashboard for policy deployment, inspection, and emergency panic-button freeze | [GitHub](https://github.com/aigbagbobila/stellar-agent-guard-dashboard) |
+| [**stellar-agent-guard-contracts**](https://github.com/Stellar-Agent-Guard/stellar-agent-guard-contracts) | Soroban smart contracts implementing Custom Account Abstraction and spending policy firewall | [GitBook Docs](https://soroban-cost-estimator.gitbook.io/stellar-agent-guard-contracts/) |
+| [**stellar-agent-guard-sdk**](https://github.com/Stellar-Agent-Guard/stellar-agent-guard-sdk) (this repo) | TypeScript SDK for pre-flight interception, simulation pricing, and AI agent framework integration | [GitHub](https://github.com/Stellar-Agent-Guard/stellar-agent-guard-sdk) |
+| [**stellar-agent-guard-dashboard**](https://github.com/Stellar-Agent-Guard/stellar-agent-guard-dashboard) | Client-side operator dashboard for policy deployment, inspection, and emergency panic-button freeze | [GitHub](https://github.com/Stellar-Agent-Guard/stellar-agent-guard-dashboard) |
 
 ## ✅ Verified against live testnet
 
@@ -1596,7 +1635,30 @@ if (!result.ok) {
 }
 ```
 
-`verifyGuardWasm` hashes with WebCrypto (`crypto.subtle`), so the identical call runs in Node and in the browser and needs no extra dependency. It is async, because `crypto.subtle.digest` is. `GUARD_WASM_HASH` is exported if you need the constant on its own.
+`verifyGuardWasm` is the buffered convenience wrapper: it holds the whole artifact
+in memory, feeds it through the dependency-free incremental SHA-256 in `src/hash.ts`
+and returns `{ ok, expected, actual }` with both hashes even on a mismatch. Use
+`verifyGuardWasmStream` for large artifacts; it accepts any async iterable of byte
+chunks and keeps SDK memory bounded to constant hasher state plus the chunk the
+caller yielded (set `chunkSize`, and yield chunks of at most that size, to bound
+end-to-end memory):
+
+```ts
+import { createReadStream } from "node:fs";
+import { verifyGuardWasmStream } from "stellar-agent-guard-sdk";
+
+const result = await verifyGuardWasmStream(createReadStream("guard.wasm"), {
+  chunkSize: 64 * 1024,
+});
+if (!result.ok) {
+  throw new Error(`WASM mismatch: got ${result.actual}, expected ${result.expected}`);
+}
+```
+
+Both forms use the same hasher and produce identical hashes for identical bytes, in
+Node and in the browser, with no extra dependency. `sha256Hex` remains the
+WebCrypto one-shot helper. `GUARD_WASM_HASH` is exported if you need the constant
+on its own.
 
 ### 5/5 Live Enforcement Scenarios
 
@@ -1643,15 +1705,15 @@ This boundary is an inherent property of the platform (the auth context does not
 
 ## Contact
 
-- GitHub issues: <https://github.com/aigbagbobila/stellar-agent-guard-sdk/issues>
+- GitHub issues: <https://github.com/Stellar-Agent-Guard/stellar-agent-guard-sdk/issues>
 - Maintainer (GitHub): [@aigbagbobila](https://github.com/aigbagbobila)
 - Funding: This project has no funding channel — that's deliberate.
-- Security disclosures: see the local [SECURITY.md](SECURITY.md) for SDK issues; contract/protocol issues and deployed-instance incidents go to the contracts repo's [SECURITY.md](https://github.com/aigbagbobila/stellar-agent-guard-contracts/blob/main/SECURITY.md)
+- Security disclosures: see the local [SECURITY.md](SECURITY.md) for SDK issues; contract/protocol issues and deployed-instance incidents go to the contracts repo's [SECURITY.md](https://github.com/Stellar-Agent-Guard/stellar-agent-guard-contracts/blob/main/SECURITY.md)
 - Security review: [`docs/attack-surface.md`](docs/attack-surface.md) maps where untrusted data enters and leaves the SDK, and [`docs/threat-model.md`](docs/threat-model.md) states what can go wrong
 
 ## License
 
-Licensed under [MIT](LICENSE). This is unaudited security tooling that gates real fund access — see the contracts repo's [SECURITY.md](https://github.com/aigbagbobila/stellar-agent-guard-contracts/blob/main/SECURITY.md) before considering mainnet use.
+Licensed under [MIT](LICENSE). This is unaudited security tooling that gates real fund access — see the contracts repo's [SECURITY.md](https://github.com/Stellar-Agent-Guard/stellar-agent-guard-contracts/blob/main/SECURITY.md) before considering mainnet use.
 
 ## Contributing
 
@@ -1667,8 +1729,8 @@ a browser-safe core, and logger-optional silence. Departures are maintainer
 decisions (`tier:maintainer-decision`), not silent exceptions.
 
 Looking for something to work on? The
-[issue backlog](https://github.com/aigbagbobila/stellar-agent-guard-sdk/issues)
+[issue backlog](https://github.com/Stellar-Agent-Guard/stellar-agent-guard-sdk/issues)
 holds scoped issues with Summary / Acceptance Criteria / Tech Stack — good first tasks for
 the Drips Stellar Wave contributor sprints.
 
-![Contributors](https://contrib.rocks/image?repo=aigbagbobila/stellar-agent-guard-sdk)
+![Contributors](https://contrib.rocks/image?repo=Stellar-Agent-Guard/stellar-agent-guard-sdk)

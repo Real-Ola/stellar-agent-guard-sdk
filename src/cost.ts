@@ -42,8 +42,18 @@ import {
   type rpc,
   type xdr,
 } from "@stellar/stellar-sdk";
-import { ContractResponseError, InvalidFeeCeilingError, InvalidInputError } from "./errors.ts";
-import { INCLUSION_FEE, normalizeFeeStroops, parseSimulationResourceFee } from "./tx.ts";
+import {
+  ContractResponseError,
+  InvalidFeeCeilingError,
+  InvalidInputError,
+  redactedErrorMessage,
+} from "./errors.ts";
+import {
+  DEFAULT_INCLUSION_FEE_STROOPS,
+  normalizeFeeStroops,
+  parseInclusionFee,
+  parseSimulationResourceFee,
+} from "./tx.ts";
 import type { PreFlightDecision, PreFlightInterceptor } from "./preflight.ts";
 import type { ContractCall } from "./tx.ts";
 import type { PolicyConfig } from "./policy.ts";
@@ -557,6 +567,14 @@ export interface CostPreCheckConfig {
    * Default: off (no warning).
    */
   warnAtRatio?: number | undefined;
+  /**
+   * Configurable inclusion fee in stroops. Defaults to 100 stroops
+   * (`DEFAULT_INCLUSION_FEE_STROOPS`). Used when `feeSource` is `"fixed"` and
+   * as the fallback when an `"rpc"` quote is unusable.
+   */
+  inclusionFeeStroops?: bigint | string | number | null | undefined;
+  /** Alias for `inclusionFeeStroops`. */
+  inclusionFee?: bigint | string | number | null | undefined;
 }
 
 /** The two fee components, kept separate so they are never conflated. */
@@ -567,6 +585,14 @@ export interface FeeBreakdown {
   inclusionFeeStroops: bigint;
   /** `resourceFeeStroops + inclusionFeeStroops` — what the caller actually pays. */
   totalFeeStroops: bigint;
+}
+
+/** Fee quote for a wrapped envelope, including the increment over its inner fee. */
+export interface FeeBumpBreakdown extends FeeBreakdown {
+  /** Full fee limit encoded by the outer envelope, including the resource fee. */
+  outerFeeStroops: bigint;
+  /** Increment above the inner fee, or null when the supplied outer fee is zero. */
+  bump: { component: "outer_fee"; amountStroops: bigint } | null;
 }
 
 /**
@@ -775,23 +801,61 @@ export interface CostWithDecision {
 }
 
 /**
- * Split a simulation's resource fee into the two components a caller is charged.
+ * Split a simulation's resource fee and the declared inner inclusion fee.
  *
- * Pure: no network, no configuration. By default the inclusion fee is the SDK's
- * own declared floor for a single-operation transaction (`INCLUSION_FEE` in
- * `tx.ts`), which is the same value the built envelope uses, so this cannot
- * drift from what is actually submitted. An explicit second argument overrides
- * it for `feeSource: "rpc"` quotes, where the caller asked for a fee-market
- * percentile instead of the floor.
+ * The second argument overrides the SDK floor, including for RPC fee quotes.
+ * An explicit third argument supplies the full fee limit of a Stellar fee-bump
+ * envelope. It supersedes the inner total. Zero denotes an absent outer fee.
  */
 export function feeBreakdown(
   resourceFeeStroops: bigint,
-  inclusionFeeStroops: bigint = BigInt(INCLUSION_FEE),
-): FeeBreakdown {
+  inclusionFeeStroops?: bigint | string | number | null,
+): FeeBreakdown;
+export function feeBreakdown(
+  resourceFeeStroops: bigint,
+  inclusionFeeStroops: bigint | undefined,
+  outerFeeStroops: bigint,
+): FeeBumpBreakdown;
+export function feeBreakdown(
+  resourceFeeStroops: bigint,
+  inclusionFeeStroops?: bigint | string | number | null,
+  outerFeeStroops?: bigint,
+): FeeBreakdown | FeeBumpBreakdown {
+  if (outerFeeStroops === undefined) {
+    const inclusionFee = parseInclusionFee(inclusionFeeStroops);
+    return {
+      resourceFeeStroops,
+      inclusionFeeStroops: inclusionFee,
+      totalFeeStroops: resourceFeeStroops + inclusionFee,
+    };
+  }
+
+  // The fee-bump form is strict: it takes bigints only, so a malformed amount
+  // cannot be silently coerced into a different envelope's fee.
+  const inclusionFee =
+    inclusionFeeStroops === undefined ? DEFAULT_INCLUSION_FEE_STROOPS : inclusionFeeStroops;
+  const amounts: unknown[] = [resourceFeeStroops, inclusionFee, outerFeeStroops];
+  if (amounts.some((fee) => typeof fee !== "bigint" || (fee as bigint) < 0n)) {
+    throw new TypeError(
+      "fee-bump amounts must be non-negative bigints and a positive outer fee must exceed the inner fee",
+    );
+  }
+  const resource = resourceFeeStroops;
+  const inclusion = inclusionFee as bigint;
+  const outer = outerFeeStroops;
+  const innerFee = resource + inclusion;
+  if (outer !== 0n && outer <= innerFee) {
+    throw new TypeError(
+      "fee-bump amounts must be non-negative bigints and a positive outer fee must exceed the inner fee",
+    );
+  }
+
   return {
-    resourceFeeStroops,
-    inclusionFeeStroops: inclusionFee,
-    totalFeeStroops: resourceFeeStroops + inclusionFee,
+    resourceFeeStroops: resource,
+    inclusionFeeStroops: inclusion,
+    totalFeeStroops: outer === 0n ? innerFee : outer,
+    outerFeeStroops: outer,
+    bump: outer === 0n ? null : { component: "outer_fee", amountStroops: outer - innerFee },
   };
 }
 
@@ -1222,12 +1286,12 @@ export class CostPreChecker {
       options?.maxFeeStroops !== undefined
         ? validateFeeCeiling(options.maxFeeStroops)
         : (this.maxFeeStroops ?? null);
-    const inclusionFee =
+    const inclusionFeeOverride =
       options?.inclusionFeeStroops !== undefined
         ? parseInclusionFee(options.inclusionFeeStroops)
         : options?.inclusionFee !== undefined
           ? parseInclusionFee(options.inclusionFee)
-          : this.inclusionFeeStroops;
+          : undefined;
     // Same boundary for the window snapshot: an unusable snapshot is a
     // configuration error, checked before any RPC, and `null` explicitly
     // clears a configured snapshot for this one check.
@@ -1254,9 +1318,9 @@ export class CostPreChecker {
     // An unpriced verdict has no quote to price, so it makes no fee-stats RPC.
     const pricing =
       decision.kind === "admissible"
-        ? await this.resolveFeePricing()
+        ? await this.resolveFeePricing(inclusionFeeOverride)
         : {
-            inclusionFeeStroops: BigInt(INCLUSION_FEE),
+            inclusionFeeStroops: this.inclusionFeeStroops,
             feeSource: "fixed" as const,
             attemptedRpc: false,
           };
@@ -1447,13 +1511,22 @@ export class CostPreChecker {
    * quotes the configured Soroban percentile; any failure — transport, malformed
    * distribution, unusable value — falls back to the fixed fee with an explicit
    * `fallbackReason`, never a silent substitution and never an exception that
-   * would turn a priced call into a crash.
+   * would turn a priced call into a crash. A zero or negative percentile value
+   * is rejected as unusable so a failed or partial response can never price a
+   * transaction at zero.
    */
-  private async resolveFeePricing(): Promise<ResolvedFeePricing> {
+  private async resolveFeePricing(override?: bigint): Promise<ResolvedFeePricing> {
+    if (override !== undefined) {
+      return {
+        inclusionFeeStroops: override,
+        feeSource: "fixed",
+        attemptedRpc: false,
+      };
+    }
     const provider = this.feeStatsProvider;
     if (this.feeSource !== "rpc" || provider === undefined) {
       return {
-        inclusionFeeStroops: BigInt(INCLUSION_FEE),
+        inclusionFeeStroops: this.inclusionFeeStroops,
         feeSource: "fixed",
         attemptedRpc: false,
       };
@@ -1463,14 +1536,17 @@ export class CostPreChecker {
       const stats = await provider();
       const raw = stats?.sorobanInclusionFee?.[percentile];
       let inclusionFeeStroops: bigint;
-      if (typeof raw === "bigint" && raw >= 0n) inclusionFeeStroops = raw;
-      else if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0)
+      if (typeof raw === "bigint" && raw > 0n) inclusionFeeStroops = raw;
+      else if (typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0)
         inclusionFeeStroops = BigInt(raw);
-      else if (typeof raw === "string" && /^\d+$/.test(raw)) inclusionFeeStroops = BigInt(raw);
-      else
+      else if (typeof raw === "string" && /^\d+$/.test(raw) && BigInt(raw) > 0n)
+        inclusionFeeStroops = BigInt(raw);
+      else {
+        const rendered = typeof raw === "bigint" ? `${raw}n` : JSON.stringify(raw);
         throw new Error(
-          `sorobanInclusionFee.${percentile} is not a non-negative integer (${JSON.stringify(raw)})`,
+          `sorobanInclusionFee.${percentile} is not a positive integer (${rendered})`,
         );
+      }
 
       const feeStatsLedger = feeStatsLedgerOf(stats.latestLedger);
       return {
@@ -1482,11 +1558,11 @@ export class CostPreChecker {
       };
     } catch (error) {
       return {
-        inclusionFeeStroops: BigInt(INCLUSION_FEE),
+        inclusionFeeStroops: this.inclusionFeeStroops,
         feeSource: "fixed",
         percentile,
         attemptedRpc: true,
-        fallbackReason: `fee stats unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        fallbackReason: `fee stats unavailable: ${redactedErrorMessage(error)}`,
       };
     }
   }

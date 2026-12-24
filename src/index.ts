@@ -27,13 +27,16 @@ export {
   BroadcastError,
   ContractResponseError,
   FeeCapExceededError,
+  GUARD_ERROR_CODES,
   GuardError,
   GuardUndeterminedError,
   InvalidFeeCeilingError,
   InvalidInputError,
+  isGuardError,
   PolicyDecodeError,
   PolicyEncodeError,
   PolicyFileReadError,
+  PolicyFileTooLargeError,
   PolicyValidationError,
   SignerTimeoutError,
   SigningError,
@@ -41,7 +44,13 @@ export {
   SimulationError,
 } from "./errors.ts";
 
-export type { PolicyEncodingFailure, PolicyEncodingRuleId } from "./errors.ts";
+export { isFailClosed, isRetryable } from "./error-predicates.ts";
+export type { ErrorDisposition, KnownErrorClass } from "./error-predicates.ts";
+
+export type { GuardErrorCode, PolicyEncodingFailure, PolicyEncodingRuleId } from "./errors.ts";
+
+export { toUserMessage } from "./user-message.ts";
+export type { UserMessage } from "./user-message.ts";
 
 export { FakeClock, systemClock } from "./clock.ts";
 
@@ -52,8 +61,10 @@ export {
   ACCOUNT_STATE_REASONS,
   GUARD_REASON_CODES,
   GUARD_REASONS,
+  POLICY_RULE_REMEDIATIONS,
   explainReason,
   isGuardReason,
+  policyRuleRemediation,
   reasonMessages,
   reasonMessagesEn,
   reasonName,
@@ -192,6 +203,7 @@ export {
   INVOKE_ERROR_CAUSES,
   InvokeRetryError,
   invoke,
+  invokeMany,
   invokeQueueStats,
   RpcTimeoutError,
   topicSymbols,
@@ -203,6 +215,11 @@ export {
   type InvokeDryRunVerdict,
   type InvokeErrorCause,
   type InvokeErrorOutcome,
+  type InvokeManyCall,
+  type InvokeManyItemResult,
+  type InvokeManyParams,
+  type InvokeManyResult,
+  type InvokeManySummary,
   type InvokeOptions,
   type InvokeOutcome,
   type InvokeParams,
@@ -285,6 +302,9 @@ export type {
   CostTransactionCheckOptions,
   CostWithDecision,
   FeeBreakdown,
+  FeeBumpBreakdown,
+  FeeCeilingVerdict,
+  FeeCeilingVerdictKind,
   FeePercentile,
   FeeSource,
   FeeStatsProvider,
@@ -354,6 +374,7 @@ export {
 
 export {
   DEFAULT_AUTH_REFRESH_MARGIN_LEDGERS,
+  DEFAULT_INCLUSION_FEE_STROOPS,
   DEFAULT_WAIT_POLL_INTERVAL_MS,
   DEFAULT_WAIT_TIMEOUT_MS,
   GUARD_STORAGE_KEYS,
@@ -372,6 +393,7 @@ export {
   isStaleLedgerResourceFailure,
   isValidAgentPublicKey,
   keypairAgentSigner,
+  parseInclusionFee,
   refreshNearExpiryAuthEntries,
   toAgentSigner,
   validateAgentPublicKey,
@@ -441,15 +463,20 @@ export {
   sha256Hex,
   toHex,
   verifyGuardWasm,
+  verifyGuardWasmStream,
   type GuardWasmVerification,
+  type VerifyGuardWasmStreamOptions,
 } from "./wasm.ts";
 
 export {
   DEFAULT_HEARTBEAT_RETRY_OPTIONS,
+  HEARTBEAT_STATE_STORE_VERSION,
   HeartbeatBlockedError,
   HeartbeatDryRunError,
   HeartbeatIntervalError,
+  HeartbeatStateStoreError,
   InMemoryHeartbeatStateStore,
+  JsonFileHeartbeatStateStore,
   heartbeat,
   isRetryableHeartbeatFailure,
   readGuardStatus,
@@ -468,6 +495,7 @@ export {
   type HeartbeatStopResult,
   type HeartbeatSubmission,
   type HeartbeatSubmitContext,
+  type JsonFileHeartbeatStateStoreOptions,
   type SubmitHeartbeatParams,
 } from "./heartbeat.ts";
 

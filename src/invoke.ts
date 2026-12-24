@@ -27,7 +27,10 @@ import {
   SignerTimeoutError,
   SigningError,
   SimulationError,
+  brandGuardErrorClass,
   guardErrorToJSON,
+  redactedErrorMessage,
+  sanitizeSurfacedError,
   type GuardErrorJSON,
 } from "./errors.ts";
 import { GUARD_AUTH_RESULTS, decodeAuthDecision } from "./events.ts";
@@ -61,10 +64,12 @@ import {
   buildInitialEnvelope,
   describeSimulationResources,
   describeSubmissionFailure,
+  INCLUSION_FEE,
   isMinimumFeeBroadcastFailure,
   isSequenceNumberFailure,
   isStaleLedgerResourceFailure,
   normalizeFeeStroops,
+  parseInclusionFee,
   parseSimulationResourceFee,
   refreshNearExpiryAuthEntries,
   signAccountAuthEntry,
@@ -232,7 +237,9 @@ export async function withRpcAbort<T>(
         if (settled) return;
         settled = true;
         cleanup();
-        reject(error);
+        // Scrub URL credentials from transport errors at the RPC boundary, so
+        // every caller that awaits this call sees a safe error message/fields.
+        reject(sanitizeSurfacedError(error));
       },
     );
   });
@@ -384,6 +391,7 @@ export class InvokeRetryError extends Error {
     return guardErrorToJSON(this);
   }
 }
+brandGuardErrorClass(InvokeRetryError);
 
 export type InvokeDryRunVerdict = "admissible" | "blocked" | "undetermined";
 
@@ -1036,16 +1044,12 @@ function resolveFeeBumpOptions(params: InvokeParams): {
 } {
   const requested = params.feeBump?.maxAttempts ?? 3;
   const overall = params.maxRetries !== undefined ? params.maxRetries + 1 : Number.POSITIVE_INFINITY;
-  const initialInclusionFee =
-    params.feeBump?.initialInclusionFee !== undefined
-      ? params.feeBump.initialInclusionFee
-      : parseInclusionFee(params.inclusionFee ?? params.fee);
   return {
     maxAttempts: Math.max(1, Math.min(requested, overall)),
     feeMultiplier: params.feeBump?.feeMultiplier ?? 2,
     initialInclusionFee:
       params.feeBump?.initialInclusionFee === undefined
-        ? BigInt(INCLUSION_FEE)
+        ? parseInclusionFee(params.inclusionFee ?? params.fee)
         : normalizeFeeStroops(
             params.feeBump.initialInclusionFee,
             "feeBump.initialInclusionFee",
@@ -1060,6 +1064,27 @@ function resolveFeeBumpOptions(params: InvokeParams): {
             false,
           ),
   };
+}
+
+/**
+ * Run an observer hook and isolate both synchronous throws and rejected
+ * returned thenables so a broken hook can never alter pipeline control flow or
+ * leak an unhandled rejection.
+ */
+function isolateHookCall(run: () => unknown): void {
+  let result: unknown;
+  try {
+    result = run();
+  } catch {
+    return;
+  }
+  if (
+    result !== null &&
+    (typeof result === "object" || typeof result === "function") &&
+    typeof (result as { then?: unknown }).then === "function"
+  ) {
+    void Promise.resolve(result as PromiseLike<unknown>).catch(() => undefined);
+  }
 }
 
 /**
@@ -1078,11 +1103,8 @@ function emitStep(
   event: InvokeStepEvent,
 ): void {
   if (!hook) return;
-  try {
-    hook(event);
-  } catch {
-    /* a broken consumer must not break the pipeline */
-  }
+  const frozen = Object.freeze({ ...event });
+  isolateHookCall(() => hook(frozen));
 }
 
 /**
@@ -1098,11 +1120,8 @@ function emitRetry(
   event: InvokeRetryEvent,
 ): void {
   if (!hook) return;
-  try {
-    hook(event);
-  } catch {
-    /* a broken consumer must not change the retry budget */
-  }
+  const frozen = Object.freeze({ ...event });
+  isolateHookCall(() => hook(frozen));
 }
 
 /**
@@ -1537,11 +1556,8 @@ function emitQueue(
   event: InvokeQueueEvent,
 ): void {
   if (!hook) return;
-  try {
-    hook(event);
-  } catch {
-    /* a broken consumer must not stall or fail the queue */
-  }
+  const frozen = Object.freeze({ ...event });
+  isolateHookCall(() => hook(frozen));
 }
 
 function accountStateFor(server: rpc.Server, publicKey: string): AccountState {
@@ -1708,7 +1724,10 @@ export async function invoke(input: InvokeParamsInput): Promise<InvokeOutcome> {
       if (ev.hash !== null) {
         submittedAtMs = clock.now();
       }
-      params.onSubmitted?.(ev);
+      if (params.onSubmitted) {
+        const frozen = Object.freeze({ ...ev });
+        isolateHookCall(() => params.onSubmitted!(frozen));
+      }
     },
   };
 
@@ -2073,7 +2092,7 @@ async function invokeDryRun(
               ok: event.status === "ok",
             });
           }
-          observer?.(event);
+          emitStep(observer, event);
         },
       },
       0,
@@ -2109,7 +2128,7 @@ async function invokeDryRun(
       // never came from the host, so the verdict degrades to undetermined.
       verdict = "undetermined";
       detail = `enforced simulation succeeded but returned an invalid resource fee: ${
-        cause instanceof Error ? cause.message : String(cause)
+        redactedErrorMessage(cause)
       }`;
       error =
         cause instanceof GuardError
@@ -2241,7 +2260,7 @@ async function invokePipeline(
   } catch (cause) {
     // The enforced simulation passed, so a failure to turn its result into a
     // transaction is a defect in construction — never a guardrail deciding.
-    const detail = `transaction assembly failed: ${cause instanceof Error ? cause.message : String(cause)}`;
+    const detail = `transaction assembly failed: ${redactedErrorMessage(cause)}`;
     return {
       kind: "error",
       detail,
@@ -2288,7 +2307,9 @@ async function invokePipeline(
   } catch (error) {
     if (error instanceof RpcTimeoutError) throw error;
     const typed =
-      error instanceof GuardError ? error : new BroadcastError(String(error), { cause: error });
+      error instanceof GuardError
+        ? error
+        : new BroadcastError(redactedErrorMessage(error), { cause: error });
     return {
       kind: "error",
       detail: typed.message,
@@ -2415,7 +2436,7 @@ export async function enforceCall(
     } catch (error) {
       return {
         kind: "error",
-        detail: error instanceof Error ? error.message : String(error),
+        detail: redactedErrorMessage(error),
         error:
           error instanceof SigningError
             ? error
@@ -2477,12 +2498,15 @@ export async function enforceCall(
     // Ledger lookup or transport failure: the guard was never asked, so this is
     // `undetermined` rather than a refusal. The original error is kept as the
     // typed cause — it is the only thing that explains *why* the probe failed.
+    // A transport error can carry the RPC URL (and any credentials in it), so
+    // both the detail line and the cause are scrubbed of URL credentials.
+    const safeError = sanitizeSurfacedError(error);
     return {
       kind: "error",
-      detail: `probe failed: ${error instanceof Error ? error.message : String(error)}`,
+      detail: `probe failed: ${redactedErrorMessage(safeError)}`,
       error: new SimulationError("authorization probe failed", {
         stage: "probe",
-        cause: error,
+        cause: safeError,
       }),
       diagnosticEvents: [],
     };
@@ -2523,7 +2547,7 @@ export async function enforceCall(
     try {
       requiredAuth = requiredAuthorizationEntries(success);
     } catch (cause) {
-      const detail = cause instanceof Error ? cause.message : String(cause);
+      const detail = redactedErrorMessage(cause);
       throw new SigningStageError(
         detail,
         cause instanceof ContractResponseError
@@ -2570,9 +2594,9 @@ export async function enforceCall(
         address = Address.fromScAddress(addressCredentials.address).toString();
       } catch (cause) {
         const detail = `required authorization has an invalid address payload: ${
-          cause instanceof Error ? cause.message : String(cause)
+                    redactedErrorMessage(cause)
         }`;
-        throw new SigningStageError(detail, new SigningError(detail, { cause }));
+          throw new SigningStageError(detail, new SigningError(detail, { cause }));
       }
 
       if (params.guardAuth && address === params.guardAuth.guard) {
@@ -2599,7 +2623,7 @@ export async function enforceCall(
           );
         } catch (error) {
           const detail = `could not sign guard authorization for ${address}: ${
-            error instanceof Error ? error.message : String(error)
+            redactedErrorMessage(error)
           }`;
           throw new SigningStageError(
             detail,
@@ -2637,7 +2661,7 @@ export async function enforceCall(
         );
       } catch (error) {
         const detail = `could not sign authorization for ${address}: ${
-          error instanceof Error ? error.message : String(error)
+          redactedErrorMessage(error)
         }`;
         throw new SigningStageError(detail, new SigningError(detail, { address, cause: error }));
       }
@@ -2661,7 +2685,7 @@ export async function enforceCall(
         if (cause instanceof RpcTimeoutError) throw cause;
         throw new SigningStageError(
           `could not read the current ledger to refresh auth entries: ${
-            cause instanceof Error ? cause.message : String(cause)
+            redactedErrorMessage(cause)
           }`,
           new AuthRefreshError("could not read the current ledger to refresh auth entries", {
             currentLedger: null,
@@ -2726,7 +2750,7 @@ export async function enforceCall(
       } catch (error) {
         if (error instanceof RpcTimeoutError) throw error;
         const detail = `could not refresh a near-expiry auth entry: ${
-          error instanceof Error ? error.message : String(error)
+          redactedErrorMessage(error)
         }`;
         throw new SigningStageError(
           detail,
@@ -2797,7 +2821,7 @@ export async function enforceCall(
     return {
       kind: "error",
       detail: `enforced simulation could not be prepared or run: ${
-        cause instanceof Error ? cause.message : String(cause)
+        redactedErrorMessage(cause)
       }`,
       error: new SimulationError("enforced simulation could not be prepared or run", {
         stage: "simulate",
@@ -2879,11 +2903,7 @@ export async function enforceCall(
       (enforced as rpc.Api.SimulateTransactionSuccessResponse).minResourceFee,
       { stage: "simulate" },
     );
-    const inclusionFeeStroops =
-      params.fee === undefined
-        ? BigInt(INCLUSION_FEE)
-        : normalizeFeeStroops(params.fee, "fee", false);
-    const fees = feeBreakdown(resourceFeeStroops, inclusionFeeStroops);
+    const fees = feeBreakdown(resourceFeeStroops, params.inclusionFee ?? params.fee);
     if (fees.totalFeeStroops > ceiling) {
       const error = new FeeCapExceededError({
         maxFeeCap: ceiling,
@@ -2935,4 +2955,169 @@ export function timeoutOutcome(error: RpcTimeoutError): InvokeErrorOutcome {
     // it out of band.
     ...(error.transactionHash !== undefined ? { transactionHash: error.transactionHash } : {}),
   };
+}
+
+/**
+ * A single call entry in {@link InvokeManyParams.calls}. Inherits any shared
+ * options from {@link InvokeManyParams} and may override them per call.
+ */
+export type InvokeManyCall = Omit<Partial<InvokeParamsInput>, "call"> & {
+  call: ContractCall;
+};
+
+/** Input parameters for {@link invokeMany}. */
+export type InvokeManyParams = Partial<Omit<InvokeParamsInput, "call">> & {
+  /** Ordered list of calls to execute sequentially. */
+  calls: ReadonlyArray<InvokeManyCall>;
+  /**
+   * Stop executing further calls as soon as a call returns a `blocked` outcome
+   * (or a `blocked` dry-run verdict). Defaults to `true`.
+   */
+  stopOnBlocked?: boolean | undefined;
+};
+
+/** Per-call result entry returned by {@link invokeMany}, preserving input order. */
+export interface InvokeManyItemResult {
+  /** 0-based index of the call in the input `calls` array. */
+  index: number;
+  status: "completed" | "skipped";
+  /** Present when `status === "completed"`. */
+  outcome?: InvokeOutcome | undefined;
+  /** Present when `status === "skipped"`. */
+  skippedReason?: "stopped_on_blocked" | "deadline_exceeded" | "aborted" | undefined;
+}
+
+/** Aggregate summary across all calls in an {@link invokeMany} run. */
+export interface InvokeManySummary {
+  total: number;
+  completed: number;
+  skipped: number;
+  allowed: number;
+  blocked: number;
+  pending: number;
+  error: number;
+  dryRun: number;
+  stopped: boolean;
+  stopReason?: "blocked" | "deadline_exceeded" | "aborted" | undefined;
+}
+
+/** Result returned by {@link invokeMany}. */
+export interface InvokeManyResult {
+  results: InvokeManyItemResult[];
+  summary: InvokeManySummary;
+}
+
+function isBlockedOutcome(outcome: InvokeOutcome): boolean {
+  if ("verdict" in outcome) return outcome.verdict === "blocked";
+  if (outcome instanceof BroadcastError) return false;
+  return outcome.kind === "blocked";
+}
+
+function combineSignals(
+  a: AbortSignal | undefined,
+  b: AbortSignal | undefined,
+): AbortSignal | undefined {
+  if (a && b) return AbortSignal.any([a, b]);
+  return a ?? b;
+}
+
+/**
+ * Execute multiple guarded calls sequentially through {@link invoke},
+ * preserving input order, sharing a single overall `deadlineMs` budget,
+ * forwarding `signal` and fee ceilings (`maxFeeStroops`, `feeBump`, `fee`),
+ * and stopping on the first blocked outcome by default (`stopOnBlocked: true`).
+ */
+export async function invokeMany(params: InvokeManyParams): Promise<InvokeManyResult> {
+  const { calls, stopOnBlocked = true, ...shared } = params;
+  const clock = shared.clock ?? systemClock;
+  const deadline =
+    shared.deadlineMs !== undefined
+      ? makeDeadline({ deadlineMs: shared.deadlineMs } as InvokeParams, clock)
+      : undefined;
+
+  const results: InvokeManyItemResult[] = [];
+  const summary: InvokeManySummary = {
+    total: calls.length,
+    completed: 0,
+    skipped: 0,
+    allowed: 0,
+    blocked: 0,
+    pending: 0,
+    error: 0,
+    dryRun: 0,
+    stopped: false,
+  };
+
+  let stopReason: InvokeManySummary["stopReason"];
+  let skippedReason: InvokeManyItemResult["skippedReason"];
+
+  for (let i = 0; i < calls.length; i++) {
+    if (skippedReason !== undefined) {
+      results.push({ index: i, status: "skipped", skippedReason });
+      summary.skipped += 1;
+      continue;
+    }
+
+    const callItem = calls[i]!;
+    const mergedSignal = combineSignals(shared.signal, callItem.signal);
+    if (mergedSignal?.aborted) {
+      stopReason = "aborted";
+      skippedReason = "aborted";
+      results.push({ index: i, status: "skipped", skippedReason });
+      summary.skipped += 1;
+      continue;
+    }
+
+    if (deadline !== undefined && deadline.expired()) {
+      stopReason = "deadline_exceeded";
+      skippedReason = "deadline_exceeded";
+      results.push({ index: i, status: "skipped", skippedReason });
+      summary.skipped += 1;
+      continue;
+    }
+
+    const remainingDeadlineMs =
+      deadline !== undefined
+        ? callItem.deadlineMs !== undefined
+          ? Math.min(deadline.remainingMs(), callItem.deadlineMs)
+          : deadline.remainingMs()
+        : callItem.deadlineMs;
+
+    const callParams = {
+      ...shared,
+      ...callItem,
+      ...(mergedSignal !== undefined ? { signal: mergedSignal } : {}),
+      ...(remainingDeadlineMs !== undefined ? { deadlineMs: remainingDeadlineMs } : {}),
+    } as InvokeParamsInput;
+
+    const outcome = await invoke(callParams);
+    results.push({ index: i, status: "completed", outcome });
+    summary.completed += 1;
+
+    if ("verdict" in outcome) {
+      summary.dryRun += 1;
+    } else if (outcome instanceof BroadcastError) {
+      summary.error += 1;
+    } else if (outcome.kind === "allowed") {
+      summary.allowed += 1;
+    } else if (outcome.kind === "blocked") {
+      summary.blocked += 1;
+    } else if (outcome.kind === "pending") {
+      summary.pending += 1;
+    } else {
+      summary.error += 1;
+    }
+
+    if (stopOnBlocked && isBlockedOutcome(outcome)) {
+      stopReason = "blocked";
+      skippedReason = "stopped_on_blocked";
+    }
+  }
+
+  if (stopReason !== undefined) {
+    summary.stopped = true;
+    summary.stopReason = stopReason;
+  }
+
+  return { results, summary };
 }
