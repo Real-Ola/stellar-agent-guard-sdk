@@ -69,10 +69,186 @@ export function parseEnvContent(raw: string): Record<string, string> {
   return out;
 }
 
+/** The gitignored env file the live suite reads. Template: `ENV_EXAMPLE_FILE`. */
+export const ENV_FILE = ".env.phase2";
+
+/** Safe-to-commit template listing every key, with no values. */
+export const ENV_EXAMPLE_FILE = ".env.phase2.example";
+
+/** Ephemeral env file generated per isolated live run. */
+export const EPHEMERAL_ENV_FILE = ".env.phase2.ephemeral";
+
+/** Ephemeral fixture file generated per isolated live run. */
+export const EPHEMERAL_FIXTURE_PATH = ".env.phase2.ephemeral.json";
+
+/** Environment variable opting in to shared-instance mode. */
+export const GUARD_FIXTURE_ENV_VAR = "GUARD_FIXTURE";
+
+/** What produces a populated `.env.phase2`, including the keys the suite does not read. */
+export const DEPLOY_COMMAND = "npm run deploy:phase2";
+
+/**
+ * Default timeout (ms) for single-RPC integration helpers (`readContract`,
+ * `readWindowTotal`, `guardTokenBalance`, `readPolicy`, `readStatus`, `assertPreconditions`).
+ */
+export const DEFAULT_HELPER_RPC_TIMEOUT_MS = 30_000;
+
+/**
+ * Default timeout (ms) for full transaction or deployment integration helpers
+ * (`installPolicy`, `transfer`, `loadPhase2Config`).
+ */
+export const DEFAULT_HELPER_TX_TIMEOUT_MS = 90_000;
+
+/**
+ * Workflow timeout in `.github/workflows/live-suite.yml` (30 minutes), kept in ms
+ * so unit tests can assert helper timeouts remain well inside the workflow budget.
+ */
+export const LIVE_SUITE_WORKFLOW_TIMEOUT_MS = 30 * 60_000;
+
+export interface HelperTimeoutOptions {
+  /** Override the helper's timeout in milliseconds (must be finite and > 0). */
+  timeoutMs?: number;
+}
+
+/**
+ * Bound an async integration helper stage so a stalled testnet RPC fails
+ * promptly with the helper name and stage rather than hanging CI.
+ */
+export async function withHelperTimeout<T>(
+  helper: string,
+  stage: string,
+  timeoutMs: number,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new RangeError(
+      `Integration helper '${helper}' requires a positive finite timeoutMs during stage '${stage}', got ${String(timeoutMs)}`,
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(
+        new Error(
+          `Integration helper '${helper}' timed out after ${timeoutMs}ms during stage '${stage}'`,
+        ),
+      );
+    }, timeoutMs);
+    run().then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+let sharedFixtureWarned = false;
+
+/**
+ * Returns true when explicitly opting in to the shared testnet instance via GUARD_FIXTURE.
+ * Accepts any non-empty value (e.g. GUARD_FIXTURE=shared, GUARD_FIXTURE=1,
+ * or a specific fixture path like tests/fixtures/phase2-instance.json).
+ */
+export function isSharedFixtureMode(): boolean {
+  const val = process.env[GUARD_FIXTURE_ENV_VAR]?.trim();
+  return Boolean(val && val.length > 0);
+}
+
+/**
+ * Returns true when running in the default isolated (ephemeral) instance mode.
+ */
+export function isEphemeralMode(): boolean {
+  return !isSharedFixtureMode();
+}
+
+/**
+ * Resolves the fixture JSON path:
+ * - In shared mode: returns custom path if GUARD_FIXTURE points to a file, else FIXTURE_PATH.
+ * - In ephemeral mode: returns GUARD_EPHEMERAL_FIXTURE or EPHEMERAL_FIXTURE_PATH if it exists,
+ *   falling back to FIXTURE_PATH.
+ */
+export function resolveFixturePath(): string {
+  if (isSharedFixtureMode()) {
+    const val = process.env[GUARD_FIXTURE_ENV_VAR]?.trim();
+    if (val && !["shared", "1", "true", "default"].includes(val.toLowerCase())) {
+      return val;
+    }
+    return FIXTURE_PATH;
+  }
+  if (process.env["GUARD_EPHEMERAL_FIXTURE"]) {
+    return process.env["GUARD_EPHEMERAL_FIXTURE"];
+  }
+  try {
+    if (readFileSync(EPHEMERAL_FIXTURE_PATH)) return EPHEMERAL_FIXTURE_PATH;
+  } catch {
+    // Falls back to FIXTURE_PATH
+  }
+  return FIXTURE_PATH;
+}
+
+/**
+ * Resolves the environment file path:
+ * - If GUARD_EPHEMERAL_ENV_FILE is set, returns that path.
+ * - If in ephemeral mode and EPHEMERAL_ENV_FILE exists, returns that path.
+ * - Otherwise returns ENV_FILE (".env.phase2").
+ */
+export function resolveEnvFile(): string {
+  if (process.env["GUARD_EPHEMERAL_ENV_FILE"]) {
+    return process.env["GUARD_EPHEMERAL_ENV_FILE"];
+  }
+  if (isEphemeralMode()) {
+    try {
+      if (readFileSync(EPHEMERAL_ENV_FILE)) return EPHEMERAL_ENV_FILE;
+    } catch {
+      // Falls back to ENV_FILE
+    }
+  }
+  return process.env["PHASE2_ENV_FILE_PATH"] ?? ENV_FILE;
+}
+
+/**
+ * Actionable warning message printed when running in shared-instance mode.
+ */
+export function sharedFixtureWarningMessage(fixturePath = resolveFixturePath()): string {
+  return (
+    `[GUARD_FIXTURE] WARNING: Running against shared testnet fixture (${fixturePath}).\n` +
+    `  Concurrent test runs may interleave sequence numbers and rolling window spend.\n` +
+    `  For isolated parallel-safe execution, unset ${GUARD_FIXTURE_ENV_VAR} to use default ephemeral mode.`
+  );
+}
+
+/**
+ * Warns once to stderr when shared fixture mode is active.
+ */
+export function warnIfSharedFixture(): void {
+  if (!sharedFixtureWarned && isSharedFixtureMode()) {
+    sharedFixtureWarned = true;
+    console.warn(sharedFixtureWarningMessage());
+  }
+}
+
+/**
+ * Reset warning state (used in unit testing).
+ */
+export function resetSharedFixtureWarning(): void {
+  sharedFixtureWarned = false;
+}
+
 /**
  * Synchronous reader for the env file, used for up-front entry checks before test runners launch.
  */
-export function readEnvFileSync(path = ENV_FILE): Record<string, string> | null {
+export function readEnvFileSync(path = resolveEnvFile()): Record<string, string> | null {
   let raw: string;
   try {
     raw = readFileSync(path, "utf8");
@@ -83,14 +259,11 @@ export function readEnvFileSync(path = ENV_FILE): Record<string, string> | null 
   return parseEnvContent(raw);
 }
 
-async function readEnvFile(path = ENV_FILE): Promise<Record<string, string> | null> {
+async function readEnvFile(path = resolveEnvFile()): Promise<Record<string, string> | null> {
   let raw: string;
   try {
     raw = await readFile(path, "utf8");
   } catch (error) {
-    // A missing file is the ordinary first-run case, not an unexpected I/O
-    // failure. Return null so the caller fails with the same actionable pointer
-    // an incomplete file gets, instead of a bare ENOENT with no next step.
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
@@ -113,26 +286,17 @@ export const REQUIRED_PHASE2_KEYS = [
   "PHASE2_OUTSIDER_SECRET",
 ] as const;
 
-/** The gitignored env file the live suite reads. Template: `ENV_EXAMPLE_FILE`. */
-export const ENV_FILE = ".env.phase2";
-
-/** Safe-to-commit template listing every key, with no values. */
-export const ENV_EXAMPLE_FILE = ".env.phase2.example";
-
-/** What produces a populated `.env.phase2`, including the keys the suite does not read. */
-export const DEPLOY_COMMAND = "npm run deploy:phase2";
-
 /**
  * The fail-fast message for an incomplete `.env.phase2`: every missing key at
  * once, plus the two ways to produce a complete file. Exported so it can be
  * asserted verbatim rather than pattern-matched loosely.
  */
-export function missingPhase2KeysMessage(missing: readonly string[]): string {
+export function missingPhase2KeysMessage(missing: readonly string[], file = ENV_FILE): string {
   return [
-    `.env.phase2 is incomplete: ${missing.length} required key(s) are missing:`,
+    `${file} is incomplete: ${missing.length} required key(s) are missing:`,
     ...missing.map((key) => `  - ${key}`),
     "",
-    `Copy the documented template and fill it in:  cp ${ENV_EXAMPLE_FILE} .env.phase2`,
+    `Copy the documented template and fill it in:  cp ${ENV_EXAMPLE_FILE} ${file}`,
     `Or provision a fresh instance (writes the file, including PHASE2_ISSUER_SECRET):  ${DEPLOY_COMMAND}`,
   ].join("\n");
 }
@@ -146,11 +310,11 @@ export function missingPhase2KeysMessage(missing: readonly string[]): string {
  * exact case the README's quick start hits first — with no `cp`/deploy pointer;
  * only a file that existed *and* was incomplete got the actionable message.
  */
-export function missingEnvFileMessage(): string {
+export function missingEnvFileMessage(file = ENV_FILE): string {
   return [
-    `${ENV_FILE} was not found in the working directory.`,
+    `${file} was not found in the working directory.`,
     "",
-    `Copy the documented template and fill it in:  cp ${ENV_EXAMPLE_FILE} ${ENV_FILE}`,
+    `Copy the documented template and fill it in:  cp ${ENV_EXAMPLE_FILE} ${file}`,
     `Or provision a fresh instance (writes the file, including PHASE2_ISSUER_SECRET):  ${DEPLOY_COMMAND}`,
   ].join("\n");
 }
@@ -183,8 +347,49 @@ export function validatePhase2Env(
   return { ok: true };
 }
 
-export async function loadPhase2Config(): Promise<Phase2Config> {
-  const env = await readEnvFile();
+export interface LoadPhase2ConfigOptions extends HelperTimeoutOptions {
+  /** Optional override for ephemeral deployment (used to test timeout behavior offline). */
+  deploy?: (options: {
+    ephemeral: boolean;
+    envPath: string;
+    fixturesPath: string;
+    quiet: boolean;
+  }) => Promise<{ envPath: string; fixturesPath: string }>;
+}
+
+export async function loadPhase2Config(
+  options: LoadPhase2ConfigOptions = {},
+): Promise<Phase2Config> {
+  if (isSharedFixtureMode()) {
+    warnIfSharedFixture();
+  }
+
+  const timeoutMs = options.timeoutMs ?? DEFAULT_HELPER_TX_TIMEOUT_MS;
+  const envPath = resolveEnvFile();
+  let env = await readEnvFile(envPath);
+
+  if ((env === null || !validatePhase2Env(env).ok) && isEphemeralMode()) {
+    // Auto-deploy fresh isolated instance if running directly without run-tests.ts pre-deployment
+    const deploy =
+      options.deploy ??
+      (await import("../../scripts/deploy-phase2-instance.ts")).deployPhase2Instance;
+    const ephemeral = await withHelperTimeout(
+      "loadPhase2Config",
+      "deployPhase2Instance",
+      timeoutMs,
+      () =>
+        deploy({
+          ephemeral: true,
+          envPath: EPHEMERAL_ENV_FILE,
+          fixturesPath: EPHEMERAL_FIXTURE_PATH,
+          quiet: true,
+        }),
+    );
+    process.env["GUARD_EPHEMERAL_ENV_FILE"] = ephemeral.envPath;
+    process.env["GUARD_EPHEMERAL_FIXTURE"] = ephemeral.fixturesPath;
+    env = await readEnvFile(ephemeral.envPath);
+  }
+
   const validation = validatePhase2Env(env);
   if (!validation.ok || env === null) {
     throw new Error(validation.message);
@@ -227,6 +432,11 @@ export async function loadPhase2Config(): Promise<Phase2Config> {
   };
 }
 
+export interface ReadContractOptions extends HelperTimeoutOptions {
+  /** Helper name used in timeout diagnostics (defaults to `"readContract"`). */
+  helperName?: string;
+}
+
 /** Read a contract view function, mutating nothing. */
 export async function readContract(
   server: rpc.Server,
@@ -234,8 +444,13 @@ export async function readContract(
   fn: string,
   args: xdr.ScVal[],
   sourceAddress: string,
+  options: ReadContractOptions = {},
 ): Promise<unknown> {
-  const account = await server.getAccount(sourceAddress);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_HELPER_RPC_TIMEOUT_MS;
+  const helper = options.helperName ?? "readContract";
+  const account = await withHelperTimeout(helper, "getAccount", timeoutMs, () =>
+    server.getAccount(sourceAddress),
+  );
   const tx = new TransactionBuilder(account, {
     fee: "100",
     networkPassphrase: TESTNET_PASSPHRASE,
@@ -243,7 +458,9 @@ export async function readContract(
     .addOperation(Operation.invokeContractFunction({ contract, function: fn, args }))
     .setTimeout(30)
     .build();
-  const sim = await server.simulateTransaction(tx);
+  const sim = await withHelperTimeout(helper, "simulateTransaction", timeoutMs, () =>
+    server.simulateTransaction(tx),
+  );
   if (rpc.Api.isSimulationError(sim)) {
     throw new Error(`read ${fn} failed: ${sim.error}`);
   }
@@ -260,18 +477,22 @@ export async function installPolicy(
   server: rpc.Server,
   config: Phase2Config,
   policy: PolicyConfig = config.policy,
+  options: HelperTimeoutOptions = {},
 ): Promise<void> {
-  const outcome = await invoke({
-    server,
-    source: config.keys.admin,
-    call: {
-      contract: unsafeContractAddress(config.guard),
-      fn: "set_policy",
-      args: [policyToScVal(policy)],
-    },
-    networkPassphrase: TESTNET_PASSPHRASE,
-    accountSigners: [config.keys.admin],
-  });
+  const timeoutMs = options.timeoutMs ?? DEFAULT_HELPER_TX_TIMEOUT_MS;
+  const outcome = await withHelperTimeout("installPolicy", "invoke", timeoutMs, () =>
+    invoke({
+      server,
+      source: config.keys.admin,
+      call: {
+        contract: unsafeContractAddress(config.guard),
+        fn: "set_policy",
+        args: [policyToScVal(policy)],
+      },
+      networkPassphrase: TESTNET_PASSPHRASE,
+      accountSigners: [config.keys.admin],
+    }),
+  );
   if (outcome.kind !== "allowed") {
     throw new Error(`set_policy did not succeed: ${JSON.stringify(outcome)}`);
   }
@@ -283,22 +504,26 @@ export async function transfer(
   config: Phase2Config,
   amount: bigint,
   to: string,
+  options: HelperTimeoutOptions = {},
 ): Promise<InvokeOutcome> {
-  return invoke({
-    server,
-    source: config.keys.agent,
-    call: {
-      contract: unsafeContractAddress(config.token),
-      fn: "transfer",
-      args: [
-        new Address(config.guard).toScVal(),
-        new Address(to).toScVal(),
-        nativeToScVal(amount, { type: "i128" }),
-      ],
-    },
-    networkPassphrase: TESTNET_PASSPHRASE,
-    guardAuth: { guard: config.guard, agent: config.keys.agent },
-  });
+  const timeoutMs = options.timeoutMs ?? DEFAULT_HELPER_TX_TIMEOUT_MS;
+  return withHelperTimeout("transfer", "invoke", timeoutMs, () =>
+    invoke({
+      server,
+      source: config.keys.agent,
+      call: {
+        contract: unsafeContractAddress(config.token),
+        fn: "transfer",
+        args: [
+          new Address(config.guard).toScVal(),
+          new Address(to).toScVal(),
+          nativeToScVal(amount, { type: "i128" }),
+        ],
+      },
+      networkPassphrase: TESTNET_PASSPHRASE,
+      guardAuth: { guard: config.guard, agent: config.keys.agent },
+    }),
+  );
 }
 
 /**
@@ -312,8 +537,12 @@ export async function transfer(
 export async function readWindowTotal(
   server: rpc.Server,
   config: Phase2Config,
+  options: HelperTimeoutOptions = {},
 ): Promise<{ total: bigint; entries: unknown[] }> {
-  const entry = await readPersistentEntry(server, config.guard, "Window");
+  const timeoutMs = options.timeoutMs ?? DEFAULT_HELPER_RPC_TIMEOUT_MS;
+  const entry = await withHelperTimeout("readWindowTotal", "getLedgerEntries", timeoutMs, () =>
+    readPersistentEntry(server, config.guard, "Window"),
+  );
   const value = entry?.value as { total?: bigint | number; entries?: unknown[] } | null | undefined;
   return {
     total: BigInt(value?.total ?? 0),
@@ -322,13 +551,18 @@ export async function readWindowTotal(
 }
 
 /** The guarded account's SAC balance, as recorded on the token contract. */
-export async function guardTokenBalance(server: rpc.Server, config: Phase2Config): Promise<bigint> {
+export async function guardTokenBalance(
+  server: rpc.Server,
+  config: Phase2Config,
+  options: HelperTimeoutOptions = {},
+): Promise<bigint> {
   const raw = await readContract(
     server,
     config.token,
     "balance",
     [new Address(config.guard).toScVal()],
     config.keys.admin.publicKey(),
+    { ...options, helperName: "guardTokenBalance" },
   );
   return BigInt((raw as bigint | number | null) ?? 0);
 }
@@ -337,8 +571,16 @@ export async function guardTokenBalance(server: rpc.Server, config: Phase2Config
 export async function readPolicy(
   server: rpc.Server,
   config: Phase2Config,
+  options: HelperTimeoutOptions = {},
 ): Promise<PolicyConfig | null> {
-  const raw = await readContract(server, config.guard, "policy", [], config.keys.admin.publicKey());
+  const raw = await readContract(
+    server,
+    config.guard,
+    "policy",
+    [],
+    config.keys.admin.publicKey(),
+    { ...options, helperName: "readPolicy" },
+  );
   return raw === null ? null : (raw as PolicyConfig);
 }
 
@@ -346,8 +588,16 @@ export async function readPolicy(
 export async function readStatus(
   server: rpc.Server,
   config: Phase2Config,
+  options: HelperTimeoutOptions = {},
 ): Promise<{ has_policy: boolean; admin_frozen: boolean; heartbeat_expired: boolean }> {
-  const raw = await readContract(server, config.guard, "status", [], config.keys.admin.publicKey());
+  const raw = await readContract(
+    server,
+    config.guard,
+    "status",
+    [],
+    config.keys.admin.publicKey(),
+    { ...options, helperName: "readStatus" },
+  );
   return raw as { has_policy: boolean; admin_frozen: boolean; heartbeat_expired: boolean };
 }
 
@@ -435,7 +685,9 @@ export function assertFixtureSchema(data: unknown): asserts data is Phase2Instan
   }
 }
 
-export async function readFixtureInstance(path = FIXTURE_PATH): Promise<Phase2InstanceFixture> {
+export async function readFixtureInstance(
+  path = resolveFixturePath(),
+): Promise<Phase2InstanceFixture> {
   const content = await readFile(path, "utf8");
   const parsed = JSON.parse(content) as unknown;
   assertFixtureSchema(parsed);
@@ -467,15 +719,21 @@ export const MIN_TOKEN_BALANCE = 1000n;
 export async function assertPreconditions(
   server: rpc.Server,
   config: Phase2Config,
-  options: { minAgentXlm?: number; minTokenBalance?: bigint } = {},
+  options: { minAgentXlm?: number; minTokenBalance?: bigint; timeoutMs?: number } = {},
 ): Promise<PreconditionCheckResult> {
   const minAgentXlm = options.minAgentXlm ?? MIN_AGENT_XLM;
   const minTokenBalance = options.minTokenBalance ?? MIN_TOKEN_BALANCE;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_HELPER_RPC_TIMEOUT_MS;
 
   // Check 1: Code exists
   let codeExists = false;
   try {
-    const instance = await server.getContractInstance(config.guard);
+    const instance = await withHelperTimeout(
+      "assertPreconditions",
+      "getContractInstance",
+      timeoutMs,
+      () => server.getContractInstance(config.guard),
+    );
     if (instance) codeExists = true;
   } catch (err) {
     throw new Error(
@@ -490,8 +748,12 @@ export async function assertPreconditions(
   let status: { has_policy: boolean; admin_frozen: boolean; heartbeat_expired: boolean };
   let policy: PolicyConfig | null;
   try {
-    status = await readStatus(server, config);
-    policy = await readPolicy(server, config);
+    status = await withHelperTimeout("assertPreconditions", "readStatus", timeoutMs, () =>
+      readStatus(server, config, { timeoutMs }),
+    );
+    policy = await withHelperTimeout("assertPreconditions", "readPolicy", timeoutMs, () =>
+      readPolicy(server, config, { timeoutMs }),
+    );
   } catch (err) {
     throw new Error(
       `[FIXTURE PRECONDITION FAILED] Failed reading status or policy from guard ${config.guard}.\n` +
@@ -512,7 +774,9 @@ export async function assertPreconditions(
   // Check 3: Agent classic account balance >= N
   let agentBalanceXlm: number;
   try {
-    const entry = await server.getAccountEntry(config.keys.agent.publicKey());
+    const entry = await withHelperTimeout("assertPreconditions", "getAccountEntry", timeoutMs, () =>
+      server.getAccountEntry(config.keys.agent.publicKey()),
+    );
     const stroops = BigInt(entry.balance.toString());
     agentBalanceXlm = Number(stroops) / 10_000_000;
   } catch (err) {
@@ -535,7 +799,12 @@ export async function assertPreconditions(
   // Check 4: Token balance >= N
   let tokenBalance: bigint;
   try {
-    tokenBalance = await guardTokenBalance(server, config);
+    tokenBalance = await withHelperTimeout(
+      "assertPreconditions",
+      "guardTokenBalance",
+      timeoutMs,
+      () => guardTokenBalance(server, config, { timeoutMs }),
+    );
   } catch (err) {
     throw new Error(
       `[FIXTURE PRECONDITION FAILED] Failed reading guard token balance from token contract ${config.token}.\n` +

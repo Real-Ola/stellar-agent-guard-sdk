@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Account, Address, Keypair, nativeToScVal, rpc, xdr } from "@stellar/stellar-sdk";
 import {
+  DEFAULT_MAX_CONCURRENT_SIMULATIONS,
   InvalidInputError,
   PreFlightInterceptor,
   PreFlightUndeterminedError,
@@ -15,9 +16,15 @@ import {
   validateContractCall,
   type PreFlightCacheOptions,
   type PreFlightDecision,
+  type PreFlightVerdictEvent,
 } from "../../src/preflight.ts";
 import { RpcTimeoutError } from "../../src/invoke.ts";
-import { ContractResponseError } from "../../src/errors.ts";
+import {
+  ContractResponseError,
+  GuardError,
+  GuardUndeterminedError,
+  RateLimitedError,
+} from "../../src/errors.ts";
 import { GuardBlockedError } from "../../src/reasons.ts";
 import type { PolicyConfig } from "../../src/policy.ts";
 import type { ContractCall } from "../../src/tx.ts";
@@ -67,6 +74,10 @@ function createMockServer(options?: {
     async getLatestLedger() {
       requestCount++;
       return { sequence: 1000 };
+    },
+    async getLedgerEntries() {
+      requestCount++;
+      return { entries: [] };
     },
     async simulateTransaction() {
       requestCount++;
@@ -728,6 +739,235 @@ describe("throw vs verdict contract asymmetry", () => {
   });
 });
 
+describe("assertAllowed and assertBatchAllowed behavior matrix & transport wrapping (issue #90)", () => {
+  const call = validTransferCall(100n);
+
+  it("assertAllowed: admissible verdict returns decision and does not throw", async () => {
+    const interceptor = createTestInterceptor(createMockServer());
+    const decision = await interceptor.assertAllowed(call);
+    assert.equal(decision.allowed, true);
+    assert.equal(decision.kind, "admissible");
+  });
+
+  it("assertAllowed: blocked verdict throws GuardBlockedError and extends GuardError", async () => {
+    const blockedResponse = {
+      error: "transaction failed",
+      events: [
+        {
+          event: {
+            contractId: VALID_GUARD,
+            body: {
+              v0: {
+                topics: [
+                  xdr.ScVal.scvSymbol("event_auth_checked"),
+                  xdr.ScVal.scvSymbol("blocked"),
+                  xdr.ScVal.scvSymbol("per_tx_cap_exceeded"),
+                ],
+                data: xdr.ScVal.scvMap([]),
+              },
+            },
+          },
+        },
+      ],
+    };
+    const interceptor = createTestInterceptor(
+      createMockServer({ enforcedSimulateResponse: blockedResponse }),
+    );
+    await assert.rejects(
+      async () => interceptor.assertAllowed(call),
+      (err: unknown) => {
+        assert.ok(err instanceof GuardError, "must extend GuardError");
+        assert.ok(err instanceof GuardBlockedError, "must be GuardBlockedError");
+        assert.equal(err.reason, "per_tx_cap_exceeded");
+        assert.equal(err.stage, "preflight");
+        assert.deepEqual(err.call, call);
+        return true;
+      },
+    );
+  });
+
+  it("assertAllowed: undetermined verdict throws GuardUndeterminedError and preserves underlying cause", async () => {
+    const server = createMockServer({
+      enforcedSimulateResponse: {
+        minResourceFee: "not-a-fee",
+        result: { auth: [] },
+        transactionData: {
+          getReadOnly: () => [],
+          getReadWrite: () => [],
+        },
+      },
+    });
+    const interceptor = createTestInterceptor(server);
+    await assert.rejects(
+      async () => interceptor.assertAllowed(call),
+      (err: unknown) => {
+        assert.ok(err instanceof GuardError, "must extend GuardError");
+        assert.ok(err instanceof GuardUndeterminedError, "must be GuardUndeterminedError");
+        assert.ok(err instanceof PreFlightUndeterminedError, "must be backwards compatible alias");
+        assert.equal(err.stage, "preflight");
+        assert.ok(err.cause instanceof ContractResponseError, "must preserve cause");
+        return true;
+      },
+    );
+  });
+
+  it("assertAllowed: wraps generic transport Error in GuardUndeterminedError preserving cause", async () => {
+    const transportError = new Error("fetch failed: connection reset by peer");
+    const server = {
+      ...createMockServer(),
+      async simulateTransaction() {
+        throw transportError;
+      },
+    } as unknown as rpc.Server;
+    const interceptor = createTestInterceptor(server);
+
+    await assert.rejects(
+      async () => interceptor.assertAllowed(call),
+      (err: unknown) => {
+        assert.ok(err instanceof GuardError, "must extend GuardError");
+        assert.ok(err instanceof GuardUndeterminedError, "must be GuardUndeterminedError");
+        // Transport error preserved either directly or via simulation error cause
+        const underlying =
+          err.cause === transportError ||
+          (err.cause as { cause?: unknown })?.cause === transportError;
+        assert.ok(underlying, "original Error must be preserved on cause");
+        assert.match(err.message, /fetch failed: connection reset by peer/);
+        assert.equal(err.stage, "preflight");
+        return true;
+      },
+    );
+  });
+
+  it("assertAllowed: wraps raw uncaught Error from check in GuardUndeterminedError with direct cause", async () => {
+    const interceptor = createTestInterceptor(createMockServer());
+    const rawError = new Error("raw transport socket exploded");
+    interceptor.check = async () => {
+      throw rawError;
+    };
+
+    await assert.rejects(
+      async () => interceptor.assertAllowed(call),
+      (err: unknown) => {
+        assert.ok(err instanceof GuardError);
+        assert.ok(err instanceof GuardUndeterminedError);
+        assert.strictEqual(err.cause, rawError);
+        assert.match(err.message, /raw transport socket exploded/);
+        return true;
+      },
+    );
+  });
+
+  it("assertAllowed: wraps non-Error throws in GuardUndeterminedError preserving cause", async () => {
+    const interceptor = createTestInterceptor(createMockServer());
+    interceptor.check = async () => {
+      throw "raw socket error";
+    };
+
+    await assert.rejects(
+      async () => interceptor.assertAllowed(call),
+      (err: unknown) => {
+        assert.ok(err instanceof GuardError, "must extend GuardError");
+        assert.ok(err instanceof GuardUndeterminedError, "must be GuardUndeterminedError");
+        assert.strictEqual(
+          err.cause,
+          "raw socket error",
+          "primitive throw must be preserved on cause",
+        );
+        assert.match(err.message, /raw socket error/);
+        assert.equal(err.stage, "preflight");
+        return true;
+      },
+    );
+  });
+
+  it("assertAllowed: rethrows InvalidInputError programmer validation errors directly", async () => {
+    const interceptor = createTestInterceptor(createMockServer());
+    const invalidCall = { contract: "", fn: "", args: [] } as unknown as ContractCall;
+
+    await assert.rejects(
+      async () => interceptor.assertAllowed(invalidCall),
+      (err: unknown) => {
+        assert.ok(err instanceof InvalidInputError, "programmer error must not be wrapped");
+        return true;
+      },
+    );
+  });
+
+  it("assertBatchAllowed: behavior matrix for admissible, blocked, undetermined, and transport failure", async () => {
+    // 1. All admissible
+    const interceptor = createTestInterceptor(createMockServer());
+    const batchRes = await interceptor.assertBatchAllowed([call]);
+    assert.equal(batchRes.overallAdmissible, true);
+
+    // 2. Blocked in batch throws GuardBlockedError
+    const blockedResponse = {
+      error: "transaction failed",
+      events: [
+        {
+          event: {
+            contractId: VALID_GUARD,
+            body: {
+              v0: {
+                topics: [
+                  xdr.ScVal.scvSymbol("event_auth_checked"),
+                  xdr.ScVal.scvSymbol("blocked"),
+                  xdr.ScVal.scvSymbol("recipient_not_allowed"),
+                ],
+                data: xdr.ScVal.scvMap([]),
+              },
+            },
+          },
+        },
+      ],
+    };
+    const blockedInterceptor = createTestInterceptor(
+      createMockServer({ enforcedSimulateResponse: blockedResponse }),
+    );
+    await assert.rejects(
+      async () => blockedInterceptor.assertBatchAllowed([call]),
+      (err: unknown) => {
+        assert.ok(err instanceof GuardBlockedError);
+        assert.equal(err.reason, "recipient_not_allowed");
+        return true;
+      },
+    );
+
+    // 3. Undetermined in batch throws GuardUndeterminedError
+    const undeterminedInterceptor = createTestInterceptor(
+      createMockServer({
+        enforcedSimulateResponse: {
+          minResourceFee: "invalid-fee",
+          result: { auth: [] },
+          transactionData: { getReadOnly: () => [], getReadWrite: () => [] },
+        },
+      }),
+    );
+    await assert.rejects(
+      async () => undeterminedInterceptor.assertBatchAllowed([call]),
+      (err: unknown) => {
+        assert.ok(err instanceof GuardUndeterminedError);
+        assert.ok(err.cause instanceof ContractResponseError);
+        return true;
+      },
+    );
+
+    // 4. Raw transport error during batch throws wrapped GuardUndeterminedError
+    const transportErr = new Error("batch network down");
+    const failingInterceptor = createTestInterceptor(createMockServer());
+    failingInterceptor.checkBatch = async () => {
+      throw transportErr;
+    };
+    await assert.rejects(
+      async () => failingInterceptor.assertBatchAllowed([call]),
+      (err: unknown) => {
+        assert.ok(err instanceof GuardUndeterminedError);
+        assert.strictEqual(err.cause, transportErr);
+        return true;
+      },
+    );
+  });
+});
+
 /* -------------------------------------------------------------------------- */
 /*             Pre-flight resource-fee handling (fail closed)                 */
 /* -------------------------------------------------------------------------- */
@@ -856,6 +1096,146 @@ function callWithAmount(amount: bigint): ContractCall {
   };
 }
 
+describe("PreFlightInterceptor warmCache (issue #413)", () => {
+  it("warms the same cache path and reports counts that match it", async () => {
+    const harness = makeHarness();
+    const interceptor = makeInterceptor(harness, { cache: { ttlMs: 5_000 } });
+    const calls = [harness.call, callWithAmount(7n)];
+
+    const first = await interceptor.warmCache(calls);
+    assert.deepEqual(first, {
+      attempted: 2,
+      cached: 2,
+      blocked: 0,
+      undetermined: 0,
+      durationMs: first.durationMs,
+    });
+    assert.equal(harness.simulations, 4);
+    assert.equal(interceptor.getCacheStats().size, 2);
+
+    // A second warm reuses the stored verdicts rather than simulating again.
+    const second = await interceptor.warmCache(calls);
+    assert.equal(second.cached, 2);
+    assert.equal(harness.simulations, 4);
+  });
+
+  it("reports a blocked call without throwing and caches the verdict", async () => {
+    const blockedErrorResponse = {
+      error: "transaction failed",
+      events: [
+        {
+          event: {
+            contractId: VALID_GUARD,
+            body: {
+              v0: {
+                topics: [
+                  xdr.ScVal.scvSymbol("event_auth_checked"),
+                  xdr.ScVal.scvSymbol("blocked"),
+                  xdr.ScVal.scvSymbol("per_tx_cap_exceeded"),
+                ],
+                data: xdr.ScVal.scvMap([]),
+              },
+            },
+          },
+        },
+      ],
+    };
+    const server = createMockServer({ enforcedSimulateResponse: blockedErrorResponse });
+    const interceptor = new PreFlightInterceptor({
+      server,
+      networkPassphrase: "Test SDF Network ; September 2015",
+      guard: VALID_GUARD,
+      agent: Keypair.random(),
+      source: Keypair.random(),
+      cache: { ttlMs: 5_000 },
+    });
+
+    const summary = await interceptor.warmCache([validTransferCall(5_000n)]);
+    assert.equal(summary.attempted, 1);
+    assert.equal(summary.blocked, 1);
+    assert.equal(summary.cached, 1);
+    assert.equal(summary.undetermined, 0);
+    assert.equal(interceptor.getCacheStats().size, 1);
+  });
+
+  it("stores nothing when the cache is disabled by config", async () => {
+    const harness = makeHarness();
+    const interceptor = makeInterceptor(harness);
+
+    const summary = await interceptor.warmCache([harness.call]);
+    assert.equal(summary.attempted, 1);
+    assert.equal(summary.cached, 0);
+    assert.equal(summary.blocked, 0);
+    assert.equal(summary.undetermined, 0);
+    assert.equal(interceptor.getCacheStats().size, 0);
+    assert.equal(harness.simulations, 2);
+  });
+});
+
+describe("check() typed-failure boundary (issue #412)", () => {
+  it("turns a server rejecting with a string or plain object into undetermined, preserving cause", async () => {
+    for (const thrown of ["boom", { code: "injected" }]) {
+      const source = Keypair.random();
+      const server = {
+        getAccount: async () => new Account(source.publicKey(), "1"),
+        getLatestLedger: async () => {
+          throw thrown;
+        },
+        simulateTransaction: async () => {
+          throw thrown;
+        },
+      } as unknown as rpc.Server;
+      const interceptor = new PreFlightInterceptor({
+        server,
+        networkPassphrase: "Test SDF Network ; September 2015",
+        guard: VALID_GUARD,
+        agent: source,
+        source,
+      });
+
+      // Never rejects, and never reports admissible. The pipeline already
+      // classifies a failed probe as a typed `SimulationError`; the original
+      // string/object survives as its `cause` rather than being stringified.
+      const decision = await interceptor.check(validTransferCall());
+      assert.equal(decision.kind, "undetermined");
+      assert.equal(decision.allowed, false);
+      assert.ok(decision.error instanceof GuardError);
+      assert.equal(decision.error.cause, thrown);
+    }
+  });
+
+  it("keeps InvalidInputError unwrapped and preserves the original value from a throwing clock", async () => {
+    const harness = makeHarness();
+    const thrown: unknown = "clock boom";
+    const clock: Clock = {
+      now: () => {
+        throw thrown;
+      },
+      sleep: async () => {},
+    };
+    const interceptor = new PreFlightInterceptor({
+      server: harness.server,
+      networkPassphrase: NETWORK_PASSPHRASE,
+      guard: CONTRACT,
+      agent: harness.source,
+      source: harness.source,
+      cache: { ttlMs: 5_000 },
+      clock,
+    });
+
+    const decision = await interceptor.check(harness.call);
+    assert.equal(decision.kind, "undetermined");
+    assert.ok(decision.error instanceof GuardUndeterminedError);
+    assert.equal(decision.error.cause, "clock boom");
+
+    await assert.rejects(
+      async () =>
+        interceptor.check({ contract: unsafeContractAddress(""), fn: "transfer", args: [] }),
+      InvalidInputError,
+    );
+  });
+});
+
 describe("PreFlightInterceptor simulation cache", () => {
   it("does not cache unless explicitly enabled", async () => {
     const harness = makeHarness();
@@ -878,7 +1258,10 @@ describe("PreFlightInterceptor simulation cache", () => {
 
     assert.equal(harness.simulations, 2);
     assert.equal(harness.latestLedgerCalls, 3);
-    assert.equal(second, first);
+    // A hit carries cache provenance (#409), so it is a new object with the
+    // same decision, not the same reference. `storedAt` makes the age exact.
+    assert.equal(second.kind, first.kind);
+    assert.equal(second.cached, true);
 
     const stats = interceptor.getCacheStats();
     assert.equal(stats.hits, 1);
@@ -1160,6 +1543,197 @@ describe("PreFlightInterceptor simulation cache", () => {
         /maxEntries must be a positive integer/,
       );
     }
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The cached path honours the caller's bound exactly like the uncached one.
+ *
+ * The cache's ledger lookup is an RPC the check makes, so it carries the same
+ * abort/timeout semantics as the enforcement pipeline: an already-aborted
+ * signal issues no RPC at all, a stalled lookup is bounded rather than waited
+ * on, and a cache failure only falls back to the uncached path while that path
+ * is still inside the caller's bound.
+ */
+describe("PreFlightInterceptor cached checks honour the caller's bound", () => {
+  /** A cached check whose ledger lookup can be stalled or made to fail. */
+  function makeCacheHarness(options: { ledger?: "ok" | "stall" | "fail-cache-read" } = {}) {
+    const source = Keypair.random();
+    let simulations = 0;
+    let latestLedgerCalls = 0;
+    const server = {
+      getAccount: async () => new Account(source.publicKey(), "1"),
+      getLatestLedger: async () => {
+        latestLedgerCalls += 1;
+        if (options.ledger === "stall") {
+          // A ledger read that never answers. The check must not wait on it.
+          return new Promise<{ sequence: number }>(() => {});
+        }
+        if (options.ledger === "fail-cache-read" && latestLedgerCalls === 1) {
+          // The cache's own lookup fails. The enforcement run reads the ledger
+          // too (for the signature expiry), and that read still succeeds.
+          throw new Error("ledger read failed");
+        }
+        return { sequence: 100 };
+      },
+      simulateTransaction: async () => {
+        simulations += 1;
+        return {
+          result: { auth: [] },
+          minResourceFee: "17",
+          transactionData: { getReadOnly: () => [], getReadWrite: () => [{}] },
+        };
+      },
+    } as unknown as rpc.Server;
+
+    return {
+      server,
+      source,
+      call: CALL,
+      get simulations() {
+        return simulations;
+      },
+      get latestLedgerCalls() {
+        return latestLedgerCalls;
+      },
+    };
+  }
+
+  function makeCachedInterceptor(
+    harness: ReturnType<typeof makeCacheHarness>,
+    cache: PreFlightCacheOptions = { ttlMs: 5_000 },
+  ): PreFlightInterceptor {
+    return new PreFlightInterceptor({
+      server: harness.server,
+      networkPassphrase: NETWORK_PASSPHRASE,
+      guard: CONTRACT,
+      agent: harness.source,
+      source: harness.source,
+      cache,
+    });
+  }
+
+  /**
+   * Await `work`, but fail the test instead of hanging when it never settles.
+   *
+   * A stalled RPC used to leave the check pending forever; without this guard
+   * that regression would hang the suite instead of failing it.
+   */
+  async function settleWithin<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        work,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${what} did not settle within ${ms}ms`)), ms);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  it("issues no RPC at all when the caller's signal is already aborted", async () => {
+    const harness = makeCacheHarness();
+    const interceptor = makeCachedInterceptor(harness);
+    const controller = new AbortController();
+    controller.abort();
+
+    const decision = await interceptor.check(harness.call, { signal: controller.signal });
+
+    assert.equal(decision.kind, "undetermined");
+    assert.ok(decision.error instanceof RpcTimeoutError);
+    assert.equal(decision.error.aborted, true);
+    // Neither the cache's ledger read nor a simulation is issued.
+    assert.equal(harness.latestLedgerCalls, 0);
+    assert.equal(harness.simulations, 0);
+  });
+
+  it("returns an undetermined timeout verdict when the ledger lookup stalls", async () => {
+    const harness = makeCacheHarness({ ledger: "stall" });
+    const interceptor = makeCachedInterceptor(harness);
+    const startedAt = Date.now();
+
+    const decision = await settleWithin(
+      interceptor.check(harness.call, { timeoutMs: 25 }),
+      2_000,
+      "the check",
+    );
+
+    assert.equal(decision.kind, "undetermined");
+    assert.ok(decision.error instanceof RpcTimeoutError);
+    assert.equal(decision.error.aborted, false);
+    assert.equal(decision.error.timeoutMs, 25);
+    assert.equal(decision.error.stage, "pre-flight");
+    // The stalled read is bounded, not awaited: the check resolves promptly
+    // instead of hanging on an RPC that will never answer.
+    assert.ok(Date.now() - startedAt < 2_000, "the check must not wait on a stalled ledger read");
+    // The uncached enforcement path is not entered once the bound has fired.
+    assert.equal(harness.latestLedgerCalls, 1);
+    assert.equal(harness.simulations, 0);
+  });
+
+  it("falls back to the uncached path when the ledger read fails", async () => {
+    const harness = makeCacheHarness({ ledger: "fail-cache-read" });
+    const interceptor = makeCachedInterceptor(harness);
+
+    const decision = await interceptor.check(harness.call);
+
+    // A failed cache lookup is not a security decision: the uncached
+    // enforcement path runs and prices the call.
+    assert.equal(decision.kind, "admissible");
+    assert.equal(harness.latestLedgerCalls, 2);
+    assert.equal(harness.simulations, 2);
+  });
+
+  it("does not enter the uncached path once the caller's signal has fired", async () => {
+    const controller = new AbortController();
+    const harness = makeCacheHarness();
+    const interceptor = new PreFlightInterceptor({
+      server: harness.server,
+      networkPassphrase: NETWORK_PASSPHRASE,
+      guard: CONTRACT,
+      agent: harness.source,
+      source: harness.source,
+      cache: {
+        ttlMs: 5_000,
+        // The revision read fails *and* the caller gives up while it is in
+        // flight: the cache cannot be consulted, and the uncached path is no
+        // longer inside the caller's bound.
+        policyRevision: () => {
+          controller.abort();
+          throw new Error("revision unavailable");
+        },
+      },
+    });
+
+    const decision = await interceptor.check(harness.call, { signal: controller.signal });
+
+    assert.equal(decision.kind, "undetermined");
+    assert.ok(decision.error instanceof RpcTimeoutError);
+    assert.equal(decision.error.aborted, true);
+    // No ledger read and no simulation: a caller that gave up gets no work.
+    assert.equal(harness.latestLedgerCalls, 0);
+    assert.equal(harness.simulations, 0);
+  });
+
+  it("still serves a cached verdict from a bounded ledger lookup", async () => {
+    const harness = makeCacheHarness();
+    const interceptor = makeCachedInterceptor(harness);
+
+    const first = await interceptor.check(harness.call, { timeoutMs: 1_000 });
+    const second = await interceptor.check(harness.call, { timeoutMs: 1_000 });
+
+    assert.equal(first.kind, "admissible");
+    assert.equal(second.kind, first.kind);
+    assert.equal(second.cached, true);
+    // The second check reused the cached verdict: one ledger read for the
+    // cache context, one inside the enforcement run, and no new simulation.
+    assert.equal(harness.latestLedgerCalls, 3);
+    assert.equal(harness.simulations, 2);
+    assert.equal(interceptor.getCacheStats().hits, 1);
   });
 });
 
@@ -1984,5 +2558,953 @@ describe("PreFlightInterceptor.checkBatch()", () => {
         }
       }
     });
+  });
+});
+
+describe("PreFlightInterceptor concurrency limit and 429 handling (issue #40)", () => {
+  const PASSPHRASE = "Test SDF Network ; September 2015";
+
+  /** A 429 as the SDK's HTTP client surfaces it (axios-style). */
+  function rateLimitError(retryAfter?: string): Error {
+    return Object.assign(new Error("Request failed with status code 429"), {
+      response: {
+        status: 429,
+        headers: retryAfter === undefined ? {} : { "retry-after": retryAfter },
+      },
+    });
+  }
+
+  const okSimulation = {
+    minResourceFee: "100",
+    latestLedger: 123_456,
+    result: { auth: [] },
+    transactionData: { getReadOnly: () => [], getReadWrite: () => [] },
+  };
+
+  /**
+   * A transport that records how many checks are in flight at once. Every check
+   * runs exactly two simulations on one transaction sequence number, so a check
+   * is "in flight" from its first simulation start to its second one finishing.
+   */
+  function instrumentedServer(options: { delayMs?: number } = {}) {
+    const active = new Set<string>();
+    const seen = new Map<string, number>();
+    let peak = 0;
+    const server = {
+      async getAccount() {
+        return { sequenceNumber: () => "100" };
+      },
+      async getLatestLedger() {
+        return { sequence: 1000 };
+      },
+      async simulateTransaction(tx: { sequence: string }) {
+        const key = tx.sequence;
+        const count = (seen.get(key) ?? 0) + 1;
+        seen.set(key, count);
+        active.add(key);
+        peak = Math.max(peak, active.size);
+        await new Promise((resolve) => setTimeout(resolve, options.delayMs ?? 5));
+        if (count === 2) active.delete(key);
+        return okSimulation;
+      },
+    } as unknown as rpc.Server;
+    return {
+      server,
+      get peak() {
+        return peak;
+      },
+    };
+  }
+
+  function interceptorFor(server: rpc.Server, extra: Record<string, unknown> = {}) {
+    return new PreFlightInterceptor({
+      server,
+      networkPassphrase: PASSPHRASE,
+      guard: VALID_GUARD,
+      agent: Keypair.random(),
+      source: Keypair.random(),
+      coalesceInFlight: false,
+      ...extra,
+    });
+  }
+
+  it("keeps at most the configured number of simulations in flight across 20 parallel checks", async () => {
+    const transport = instrumentedServer();
+    const interceptor = interceptorFor(transport.server, { maxConcurrentSimulations: 3 });
+    const decisions = await Promise.all(
+      Array.from({ length: 20 }, (_, i) => interceptor.check(validTransferCall(BigInt(i + 1)))),
+    );
+    assert.ok(
+      decisions.every((d) => d.kind === "admissible"),
+      "every queued check must still get its verdict",
+    );
+    assert.ok(transport.peak >= 2, `limit should be reached, peak ${transport.peak}`);
+    assert.ok(transport.peak <= 3, `at most 3 in flight, saw ${transport.peak}`);
+  });
+
+  it("defaults to 4 concurrent simulations", async () => {
+    const transport = instrumentedServer();
+    const interceptor = interceptorFor(transport.server);
+    await Promise.all(
+      Array.from({ length: 20 }, (_, i) => interceptor.check(validTransferCall(BigInt(i + 1)))),
+    );
+    assert.equal(DEFAULT_MAX_CONCURRENT_SIMULATIONS, 4);
+    assert.ok(transport.peak <= 4, `default limit is 4, saw ${transport.peak}`);
+  });
+
+  it("is observably unbounded when the limit is raised (the instrument can see overlap)", async () => {
+    const transport = instrumentedServer();
+    const interceptor = interceptorFor(transport.server, { maxConcurrentSimulations: 100 });
+    await Promise.all(
+      Array.from({ length: 20 }, (_, i) => interceptor.check(validTransferCall(BigInt(i + 1)))),
+    );
+    assert.ok(transport.peak > 4, `expected overlap above 4, saw ${transport.peak}`);
+  });
+
+  it("rejects an unusable limit or backoff at construction", () => {
+    const { server } = instrumentedServer();
+    for (const bad of [0, -1, 1.5, Number.NaN]) {
+      assert.throws(() => interceptorFor(server, { maxConcurrentSimulations: bad }), TypeError);
+    }
+    assert.throws(() => interceptorFor(server, { rateLimit: { backoffMs: -1 } }), TypeError);
+    assert.throws(
+      () => interceptorFor(server, { rateLimit: { maxBackoffMs: Number.NaN } }),
+      TypeError,
+    );
+  });
+
+  it("does not let a queued check that timed out take a slot later", async () => {
+    let started = 0;
+    const server = {
+      async getAccount() {
+        return { sequenceNumber: () => "100" };
+      },
+      async getLatestLedger() {
+        return { sequence: 1000 };
+      },
+      async simulateTransaction() {
+        started++;
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return okSimulation;
+      },
+    } as unknown as rpc.Server;
+    const interceptor = interceptorFor(server, { maxConcurrentSimulations: 1 });
+    const first = interceptor.check(validTransferCall(1n));
+    const second = await interceptor.check(validTransferCall(2n), { timeoutMs: 10 });
+    assert.equal(second.kind, "undetermined");
+    assert.ok(second.kind === "undetermined" && second.error instanceof RpcTimeoutError);
+    assert.equal((await first).kind, "admissible");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(started, 2, "only the first check's two simulations ran");
+  });
+
+  /** A server whose first `failures` simulations are rate limited. */
+  function limitedServer(failures: number, retryAfter?: string) {
+    let calls = 0;
+    const server = {
+      async getAccount() {
+        return { sequenceNumber: () => "100" };
+      },
+      async getLatestLedger() {
+        return { sequence: 1000 };
+      },
+      async simulateTransaction() {
+        calls++;
+        if (calls <= failures) throw rateLimitError(retryAfter);
+        return okSimulation;
+      },
+    } as unknown as rpc.Server;
+    return { server, calls: () => calls };
+  }
+
+  function recordingClock() {
+    const slept: number[] = [];
+    const clock: Clock = {
+      now: () => Date.now(),
+      sleep: async (ms: number) => {
+        slept.push(ms);
+      },
+    };
+    return { clock, slept };
+  }
+
+  it("waits once on a first 429 and then succeeds", async () => {
+    const { server } = limitedServer(1);
+    const { clock, slept } = recordingClock();
+    const decision = await interceptorFor(server, { clock }).check(validTransferCall());
+    assert.equal(decision.kind, "admissible");
+    assert.deepEqual(slept, [500], "one bounded default backoff");
+  });
+
+  it("honours Retry-After, capped at maxBackoffMs", async () => {
+    const short = recordingClock();
+    await interceptorFor(limitedServer(1, "2").server, { clock: short.clock }).check(
+      validTransferCall(),
+    );
+    assert.deepEqual(short.slept, [2000]);
+
+    const long = recordingClock();
+    await interceptorFor(limitedServer(1, "3600").server, {
+      clock: long.clock,
+      rateLimit: { maxBackoffMs: 1500 },
+    }).check(validTransferCall());
+    assert.deepEqual(long.slept, [1500]);
+  });
+
+  it("returns undetermined with cause rate_limited when the 429 persists", async () => {
+    const { server, calls } = limitedServer(Number.POSITIVE_INFINITY, "1");
+    const { clock, slept } = recordingClock();
+    const decision = await interceptorFor(server, { clock }).check(validTransferCall());
+    assert.equal(decision.kind, "undetermined");
+    assert.equal(decision.allowed, false);
+    if (decision.kind !== "undetermined") return;
+    assert.equal(decision.cause, "rate_limited");
+    assert.ok(decision.error instanceof RateLimitedError);
+    assert.equal(decision.error.kind, "rate_limited");
+    assert.equal(decision.error.retryAfterMs, 1000);
+    assert.equal(decision.error.attempts, 2);
+    assert.deepEqual(slept, [1000], "exactly one backoff, not a retry loop");
+    assert.equal(calls(), 2, "one retry only");
+  });
+
+  it("does not tag other failures as rate limited and does not retry them", async () => {
+    let calls = 0;
+    const server = {
+      async getAccount() {
+        return { sequenceNumber: () => "100" };
+      },
+      async getLatestLedger() {
+        return { sequence: 1000 };
+      },
+      async simulateTransaction() {
+        calls++;
+        throw Object.assign(new Error("boom"), { response: { status: 500 } });
+      },
+    } as unknown as rpc.Server;
+    const { clock, slept } = recordingClock();
+    const decision = await interceptorFor(server, { clock }).check(validTransferCall());
+    assert.equal(decision.kind, "undetermined");
+    assert.ok(decision.kind === "undetermined" && decision.cause === undefined);
+    assert.equal(calls, 1);
+    assert.deepEqual(slept, []);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/*      Cache provenance / forceFresh (#409) and onVerdict observer (#408)    */
+/* -------------------------------------------------------------------------- */
+
+function observedInterceptor(
+  server: rpc.Server,
+  events: PreFlightVerdictEvent[],
+  extra: { cache?: PreFlightCacheOptions; clock?: Clock; onVerdict?: () => void } = {},
+): PreFlightInterceptor {
+  return new PreFlightInterceptor({
+    server,
+    networkPassphrase: NETWORK_PASSPHRASE,
+    guard: CONTRACT,
+    agent: Keypair.random(),
+    source: Keypair.random(),
+    onVerdict: extra.onVerdict ? extra.onVerdict : (event) => events.push(event),
+    ...(extra.cache ? { cache: extra.cache } : {}),
+    ...(extra.clock ? { clock: extra.clock } : {}),
+  });
+}
+
+describe("cached verdict provenance and forceFresh (#409)", () => {
+  it("leaves a fresh decision's shape unchanged", async () => {
+    const harness = makeHarness();
+    const interceptor = makeInterceptor(harness, { cache: { ttlMs: 5_000 } });
+
+    const decision = await interceptor.check(harness.call);
+
+    assert.equal(decision.cached, undefined);
+    assert.equal(decision.observedLedger, undefined);
+    assert.equal(decision.ageMs, undefined);
+  });
+
+  it("reports the ledger and exact age on a cache hit", async () => {
+    const harness = makeHarness();
+    const clock = new FakeClock(1_000);
+    const interceptor = makeInterceptor(harness, { cache: { ttlMs: 5_000 }, clock });
+
+    await interceptor.check(harness.call);
+    clock.advance(250);
+    const hit = await interceptor.check(harness.call);
+
+    assert.equal(hit.kind, "admissible");
+    assert.equal(hit.cached, true);
+    assert.equal(hit.observedLedger, 100);
+    assert.equal(hit.ageMs, 250);
+  });
+
+  it("ages a hit from its own store time, not the first hit's", async () => {
+    const harness = makeHarness();
+    const clock = new FakeClock(1_000);
+    const interceptor = makeInterceptor(harness, { cache: { ttlMs: 5_000 }, clock });
+
+    await interceptor.check(harness.call);
+    clock.advance(100);
+    const firstHit = await interceptor.check(harness.call);
+    clock.advance(200);
+    const secondHit = await interceptor.check(harness.call);
+
+    assert.equal(firstHit.ageMs, 100);
+    assert.equal(secondHit.ageMs, 300);
+    assert.equal(firstHit.ageMs, 100, "an earlier hit's age must not be rewritten");
+  });
+
+  it("does not treat the provenance fields as part of the decision", async () => {
+    const harness = makeHarness();
+    const interceptor = makeInterceptor(harness, { cache: { ttlMs: 5_000 } });
+
+    const fresh = await interceptor.check(harness.call);
+    const hit = await interceptor.check(harness.call);
+    const { cached, observedLedger, ageMs, ...hitDecision } = hit;
+
+    assert.equal(cached, true);
+    assert.ok(observedLedger !== undefined);
+    assert.ok(ageMs !== undefined);
+    assert.deepEqual(hitDecision, fresh);
+  });
+
+  it("forceFresh always simulates and leaves the cache untouched", async () => {
+    const harness = makeHarness();
+    const interceptor = makeInterceptor(harness, { cache: { ttlMs: 5_000 } });
+
+    await interceptor.check(harness.call);
+    assert.equal(harness.simulations, 2);
+
+    const fresh = await interceptor.check(harness.call, { forceFresh: true });
+    assert.equal(harness.simulations, 4, "forceFresh must run a new simulation");
+    assert.equal(fresh.cached, undefined);
+    assert.equal(interceptor.getCacheStats().hits, 0);
+
+    const hit = await interceptor.check(harness.call);
+    assert.equal(hit.cached, true, "forceFresh must not evict the cached verdict");
+    assert.equal(harness.simulations, 4);
+  });
+
+  it("forceFresh works with no cache configured", async () => {
+    const harness = makeHarness();
+    const interceptor = makeInterceptor(harness);
+
+    const decision = await interceptor.check(harness.call, { forceFresh: true });
+
+    assert.equal(decision.kind, "admissible");
+    assert.equal(decision.cached, undefined);
+    assert.equal(harness.simulations, 2);
+  });
+
+  it("TTL expiry and ledger advance return fresh decisions without provenance", async () => {
+    const harness = makeHarness();
+    const clock = new FakeClock(1_000);
+    const interceptor = makeInterceptor(harness, { cache: { ttlMs: 100 }, clock });
+
+    await interceptor.check(harness.call);
+    clock.advance(500);
+    const afterTtl = await interceptor.check(harness.call);
+    assert.equal(afterTtl.cached, undefined);
+
+    harness.advanceLedger();
+    const afterLedger = await interceptor.check(harness.call);
+    assert.equal(afterLedger.cached, undefined);
+    assert.equal(harness.simulations, 6);
+  });
+});
+
+describe("onVerdict observer (#408)", () => {
+  it("fires once for an admissible verdict with call identity and no arguments", async () => {
+    const events: PreFlightVerdictEvent[] = [];
+    const interceptor = observedInterceptor(createMockServer(), events);
+    const call = validTransferCall();
+
+    await interceptor.check(call);
+
+    assert.equal(events.length, 1);
+    const [event] = events;
+    assert.equal(event?.kind, "admissible");
+    assert.equal(event?.cached, false);
+    assert.deepEqual(event?.call, { contract: call.contract, fn: call.fn });
+    assert.equal(Object.keys(event!.call).includes("args"), false);
+    assert.equal(typeof event?.durationMs, "number");
+    assert.ok(event!.durationMs >= 0);
+    assert.equal(event?.reason, undefined);
+  });
+
+  it("fires once for a blocked verdict with the contract reason", async () => {
+    const blockedResponse = {
+      error: "transaction failed",
+      events: [
+        {
+          event: {
+            contractId: VALID_GUARD,
+            body: {
+              v0: {
+                topics: [
+                  xdr.ScVal.scvSymbol("event_auth_checked"),
+                  xdr.ScVal.scvSymbol("blocked"),
+                  xdr.ScVal.scvSymbol("per_tx_cap_exceeded"),
+                ],
+                data: xdr.ScVal.scvMap([]),
+              },
+            },
+          },
+        },
+      ],
+    };
+    const events: PreFlightVerdictEvent[] = [];
+    const interceptor = observedInterceptor(
+      createMockServer({ enforcedSimulateResponse: blockedResponse }),
+      events,
+    );
+
+    const decision = await interceptor.check(validTransferCall());
+
+    assert.equal(decision.kind, "blocked");
+    assert.equal(events.length, 1);
+    assert.equal(events[0]?.kind, "blocked");
+    assert.equal(events[0]?.reason, "per_tx_cap_exceeded");
+  });
+
+  it("fires once for an undetermined verdict", async () => {
+    const server = {
+      async getAccount() {
+        return { sequenceNumber: () => "100" };
+      },
+      async getLatestLedger() {
+        return { sequence: 1000 };
+      },
+      async simulateTransaction() {
+        throw new Error("rpc down");
+      },
+    } as unknown as rpc.Server;
+    const events: PreFlightVerdictEvent[] = [];
+    const interceptor = observedInterceptor(server, events);
+
+    const decision = await interceptor.check(validTransferCall());
+
+    assert.equal(decision.kind, "undetermined");
+    assert.equal(events.length, 1);
+    assert.equal(events[0]?.kind, "undetermined");
+  });
+
+  it("fires on a cache hit and reports it as cached with the ledger", async () => {
+    const harness = makeHarness();
+    const events: PreFlightVerdictEvent[] = [];
+    const interceptor = new PreFlightInterceptor({
+      server: harness.server,
+      networkPassphrase: NETWORK_PASSPHRASE,
+      guard: CONTRACT,
+      agent: harness.source,
+      source: harness.source,
+      cache: { ttlMs: 5_000 },
+      onVerdict: (event) => events.push(event),
+    });
+
+    await interceptor.check(harness.call);
+    await interceptor.check(harness.call);
+
+    assert.equal(events.length, 2);
+    assert.equal(events[0]?.cached, false);
+    assert.equal(events[1]?.cached, true);
+    assert.equal(events[1]?.ledger, 100);
+  });
+
+  it("fires once per waiter on a coalesced path", async () => {
+    const events: PreFlightVerdictEvent[] = [];
+    const interceptor = observedInterceptor(createMockServer({ simulateDelayMs: 10 }), events);
+
+    const [first, second] = await Promise.all([
+      interceptor.check(validTransferCall()),
+      interceptor.check(validTransferCall()),
+    ]);
+
+    assert.equal(first.kind, "admissible");
+    assert.equal(second.kind, "admissible");
+    assert.equal(events.length, 2, "each returned verdict is reported exactly once");
+    assert.deepEqual(
+      events.map((event) => event.cached),
+      [false, false],
+    );
+  });
+
+  it("does not fire when input validation throws", async () => {
+    const events: PreFlightVerdictEvent[] = [];
+    const interceptor = observedInterceptor(createMockServer(), events);
+
+    await assert.rejects(
+      async () =>
+        interceptor.check({ contract: unsafeContractAddress(""), fn: "transfer", args: [] }),
+      InvalidInputError,
+    );
+    assert.equal(events.length, 0);
+  });
+
+  it("a throwing hook cannot change the verdict or its fee data", async () => {
+    const interceptor = observedInterceptor(createMockServer(), [], {
+      onVerdict: () => {
+        throw new Error("observer exploded");
+      },
+    });
+
+    const decision = await interceptor.check(validTransferCall());
+
+    assert.equal(decision.kind, "admissible");
+    assert.equal(decision.allowed, true);
+    assert.ok(decision.kind === "admissible" && decision.estimatedResourceFee > 0n);
+  });
+
+  it("a rejected async hook is swallowed instead of becoming an unhandled rejection", async () => {
+    const interceptor = new PreFlightInterceptor({
+      server: createMockServer(),
+      networkPassphrase: NETWORK_PASSPHRASE,
+      guard: VALID_GUARD,
+      agent: Keypair.random(),
+      source: Keypair.random(),
+      onVerdict: async () => {
+        throw new Error("async observer exploded");
+      },
+    });
+
+    const decision = await interceptor.check(validTransferCall());
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(decision.kind, "admissible");
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Batch deadline (#407): `deadlineMs` is one absolute budget for the whole
+ * batch, not a per-call value and not documentation-only. Time is advanced by
+ * the mock server so the test never sleeps.
+ */
+describe("PreFlightInterceptor.checkBatch() deadline enforcement (#407)", () => {
+  function deadlineServer(onSimulate: (clock: { advance: (ms: number) => void }) => void) {
+    let simulations = 0;
+    const clock = {
+      now: 0,
+      advance(ms: number) {
+        this.now += ms;
+      },
+    };
+    const server = {
+      getAccount: async () => new Account(Keypair.random().publicKey(), "1"),
+      getLatestLedger: async () => ({ sequence: 100 }),
+      simulateTransaction: async () => {
+        simulations += 1;
+        onSimulate(clock);
+        return {
+          result: { auth: [] },
+          minResourceFee: "10",
+          transactionData: { getReadOnly: () => [], getReadWrite: () => [] },
+        };
+      },
+    } as unknown as rpc.Server;
+    return {
+      server,
+      clock: { now: () => clock.now, sleep: async (ms: number) => clock.advance(ms) },
+      simulations: () => simulations,
+    };
+  }
+
+  const batchOptions = { policy: null, initialWindowSpent: 0n };
+
+  it("starts no further calls once the budget is spent and fails them closed", async () => {
+    const harness = deadlineServer((clock) => clock.advance(40));
+    const interceptor = new PreFlightInterceptor({
+      server: harness.server,
+      networkPassphrase: "Test SDF Network ; September 2015",
+      guard: VALID_GUARD,
+      agent: Keypair.random(),
+      source: Keypair.random(),
+      clock: harness.clock,
+    });
+
+    const decision = await interceptor.checkBatch(
+      [validTransferCall(1n), validTransferCall(2n), validTransferCall(3n)],
+      { ...batchOptions, deadlineMs: 100 },
+    );
+
+    // Call 1 finishes at 80ms (admissible); call 2 starts at 80 and lands at
+    // 120 (after the deadline, so it is replaced); call 3 never starts.
+    assert.equal(decision.admissible, false);
+    assert.equal(decision.kind, "undetermined");
+    assert.equal(decision.verdicts.length, 3);
+    assert.equal(decision.verdicts[0]?.kind, "admissible", "completed verdicts keep their kind");
+    for (const verdict of decision.verdicts.slice(1)) {
+      assert.equal(verdict.kind, "undetermined");
+      if (verdict.kind !== "undetermined") throw new Error("unreachable");
+      assert.ok(verdict.error instanceof RpcTimeoutError);
+      assert.equal(verdict.error.deadline, true);
+    }
+    assert.equal(harness.simulations(), 4, "the third call must issue no RPC");
+  });
+
+  it("never returns admissible when the last started call overruns the budget", async () => {
+    const harness = deadlineServer((clock) => clock.advance(60));
+    const interceptor = new PreFlightInterceptor({
+      server: harness.server,
+      networkPassphrase: "Test SDF Network ; September 2015",
+      guard: VALID_GUARD,
+      agent: Keypair.random(),
+      source: Keypair.random(),
+      clock: harness.clock,
+    });
+
+    const decision = await interceptor.checkBatch([validTransferCall()], {
+      ...batchOptions,
+      deadlineMs: 100,
+    });
+
+    assert.equal(decision.admissible, false);
+    const verdict = decision.verdicts[0];
+    assert.equal(verdict?.kind, "undetermined");
+    if (verdict?.kind !== "undetermined") throw new Error("unreachable");
+    assert.ok(verdict.error instanceof RpcTimeoutError);
+    assert.equal(verdict.error.deadline, true);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Diagnostics-only simulation (#411): exposes the enforced pipeline without
+ * producing a verdict, with redaction controlled by `includeRaw`.
+ */
+describe("PreFlightInterceptor.simulateForDiagnostics() (#411)", () => {
+  function diagnosticsInterceptor(enforced: unknown) {
+    let simulations = 0;
+    const server = {
+      getAccount: async () => new Account(Keypair.random().publicKey(), "1"),
+      getLatestLedger: async () => ({ sequence: 100 }),
+      simulateTransaction: async () => {
+        simulations += 1;
+        if (simulations % 2 === 0) return enforced;
+        return {
+          result: { auth: [] },
+          minResourceFee: "10",
+          transactionData: { getReadOnly: () => [], getReadWrite: () => [] },
+        };
+      },
+    } as unknown as rpc.Server;
+    return {
+      interceptor: new PreFlightInterceptor({
+        server,
+        networkPassphrase: "Test SDF Network ; September 2015",
+        guard: VALID_GUARD,
+        agent: Keypair.random(),
+        source: Keypair.random(),
+      }),
+      simulations: () => simulations,
+    };
+  }
+
+  function blockedSimulation() {
+    return {
+      error: "blocked",
+      events: [
+        {
+          event: {
+            contractId: VALID_GUARD,
+            body: {
+              v0: {
+                topics: [
+                  xdr.ScVal.scvSymbol("event_auth_checked"),
+                  xdr.ScVal.scvSymbol("blocked"),
+                  xdr.ScVal.scvSymbol("per_tx_cap_exceeded"),
+                ],
+                data: xdr.ScVal.scvVoid(),
+              },
+            },
+          },
+        },
+      ],
+    };
+  }
+
+  it("returns no verdict, decodes the guard event and redacts raw payloads by default", async () => {
+    const harness = diagnosticsInterceptor(blockedSimulation());
+
+    const diagnostics = await harness.interceptor.simulateForDiagnostics(validTransferCall());
+
+    assert.equal(diagnostics.authoritative, false);
+    assert.equal("allowed" in diagnostics, false);
+    assert.equal("admissible" in diagnostics, false);
+    assert.equal(diagnostics.ok, false);
+    assert.equal(diagnostics.guardEvent?.decision?.result, "blocked");
+    assert.equal(diagnostics.guardEvent?.decision?.reason, "per_tx_cap_exceeded");
+    assert.equal(diagnostics.events[0]?.raw, undefined, "raw payloads are redacted by default");
+    // Both probe and enforced simulation ran; no broadcast path exists here.
+    assert.equal(harness.simulations(), 2);
+  });
+
+  it("retains raw payloads when includeRaw is set", async () => {
+    const harness = diagnosticsInterceptor(blockedSimulation());
+
+    const diagnostics = await harness.interceptor.simulateForDiagnostics(validTransferCall(), {
+      includeRaw: true,
+    });
+
+    assert.notEqual(diagnostics.events[0]?.raw, undefined);
+  });
+
+  it("reports a network failure as a typed error, not a verdict", async () => {
+    const harness = diagnosticsInterceptor(blockedSimulation());
+    // Make the probe fail before any decision can be reached.
+    const failing = new PreFlightInterceptor({
+      server: {
+        getAccount: async () => {
+          throw new Error("network down");
+        },
+      } as unknown as rpc.Server,
+      networkPassphrase: "Test SDF Network ; September 2015",
+      guard: VALID_GUARD,
+      agent: Keypair.random(),
+      source: Keypair.random(),
+    });
+
+    const diagnostics = await failing.simulateForDiagnostics(validTransferCall());
+
+    assert.equal(diagnostics.authoritative, false);
+    assert.equal(diagnostics.ok, false);
+    assert.ok(diagnostics.error instanceof GuardError);
+    assert.equal(diagnostics.guardEvent, null);
+    assert.equal(harness.simulations(), 0);
+  });
+
+  it("bounds the run with timeoutMs and signs nothing for submission", async () => {
+    let simulations = 0;
+    const stalled = {
+      getAccount: async () => new Account(Keypair.random().publicKey(), "1"),
+      getLatestLedger: async () => ({ sequence: 100 }),
+      simulateTransaction: async () => {
+        simulations += 1;
+        return new Promise(() => {});
+      },
+    } as unknown as rpc.Server;
+    const interceptor = new PreFlightInterceptor({
+      server: stalled,
+      networkPassphrase: "Test SDF Network ; September 2015",
+      guard: VALID_GUARD,
+      agent: Keypair.random(),
+      source: Keypair.random(),
+    });
+
+    const diagnostics = await interceptor.simulateForDiagnostics(validTransferCall(), {
+      timeoutMs: 10,
+    });
+
+    assert.equal(diagnostics.authoritative, false);
+    assert.equal(diagnostics.ok, false);
+    assert.ok(diagnostics.error instanceof RpcTimeoutError);
+    assert.equal(simulations, 1);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/*   Cache key collision resistance across calls, configs and networks        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A cached verdict is reused only on an exact key match: the interceptor's
+ * config identity (network, guard, agent, source, authorizers), the canonical
+ * call fingerprint and the policy revision. A collision would serve an
+ * `admissible` verdict for a different call, so these tests pin the observable
+ * behaviour — a variation misses and is re-simulated, an identical call hits —
+ * without asserting anything about the digest itself.
+ */
+describe("PreFlightInterceptor cache key collision resistance (issue #417)", () => {
+  /** Counts every simulation so a cache hit is observable as "no new work". */
+  function countingHarness() {
+    let simulations = 0;
+    const server = {
+      getAccount: async (publicKey: string) => new Account(publicKey, "1"),
+      getLatestLedger: async () => ({ sequence: 7_000 }),
+      simulateTransaction: async () => {
+        simulations += 1;
+        return {
+          result: { auth: [] },
+          minResourceFee: "17",
+          transactionData: {
+            getReadOnly: () => [],
+            getReadWrite: () => [{}],
+          },
+        };
+      },
+    } as unknown as rpc.Server;
+    return {
+      server,
+      get simulations() {
+        return simulations;
+      },
+    };
+  }
+
+  const baseAgent = Keypair.random();
+  const baseSource = Keypair.random();
+
+  function build(
+    harness: ReturnType<typeof countingHarness>,
+    overrides: Partial<{
+      networkPassphrase: string;
+      guard: typeof CONTRACT;
+      agent: Keypair;
+      source: Keypair;
+    }> = {},
+    cache: PreFlightCacheOptions = { ttlMs: 5_000 },
+  ): PreFlightInterceptor {
+    return new PreFlightInterceptor({
+      server: harness.server,
+      networkPassphrase: overrides.networkPassphrase ?? NETWORK_PASSPHRASE,
+      guard: overrides.guard ?? CONTRACT,
+      agent: overrides.agent ?? baseAgent,
+      source: overrides.source ?? baseSource,
+      cache,
+    });
+  }
+
+  const otherGuard = unsafeContractAddress(Address.contract(Buffer.alloc(32, 1)).toString());
+
+  /**
+   * The key of the single entry a check writes. Each interceptor owns a private
+   * Map, so "two instances never share an entry" holds even if the namespace
+   * were constant; asserting the keys themselves is what pins config identity.
+   */
+  function onlyCacheKey(interceptor: PreFlightInterceptor): string {
+    const keys = [...(interceptor as unknown as { cache: Map<string, unknown> }).cache.keys()];
+    assert.equal(keys.length, 1);
+    return keys[0]!;
+  }
+
+  const configCases: Array<{
+    name: string;
+    overrides: Parameters<typeof build>[1];
+  }> = [
+    {
+      name: "network passphrase",
+      overrides: { networkPassphrase: "Public Global Stellar Network ; September 2015" },
+    },
+    { name: "guard", overrides: { guard: otherGuard } },
+    { name: "agent", overrides: { agent: Keypair.random() } },
+    { name: "source", overrides: { source: Keypair.random() } },
+  ];
+
+  for (const { name, overrides } of configCases) {
+    it(`does not reuse a verdict when only the ${name} differs`, async () => {
+      const harness = countingHarness();
+      const shared = build(harness);
+      const varied = build(harness, overrides);
+
+      await shared.check(CALL);
+      assert.equal(harness.simulations, 2);
+      await shared.check(CALL);
+      assert.equal(harness.simulations, 2); // the identical call hits its entry
+
+      await varied.check(CALL);
+      assert.equal(harness.simulations, 4); // a different config misses
+      await varied.check(CALL);
+      assert.equal(harness.simulations, 4); // then hits its own entry
+
+      await shared.check(CALL);
+      assert.equal(harness.simulations, 4); // each config keeps its own verdict
+
+      // The call and revision are identical, so a different key can only come
+      // from the interceptor identity: a constant namespace would collide here.
+      assert.notEqual(onlyCacheKey(shared), onlyCacheKey(varied));
+    });
+  }
+
+  // A literal lowercase strkey is rejected by the address parser, so "address
+  // case" cannot vary; the equivalent dimensions are pinned instead: the same
+  // 32-byte payload under a different address type, and a payload one byte off.
+  const payload = Buffer.alloc(32, 7);
+  const otherPayload = Buffer.from(payload);
+  otherPayload[31] = 8;
+  const contractAddress = Address.contract(payload).toScVal();
+  const samePayloadAccount = Address.account(payload).toScVal();
+  const otherAccount = Address.account(otherPayload).toScVal();
+  const secondArg = nativeToScVal(9n, { type: "i128" });
+  const baseCall: ContractCall = {
+    contract: CONTRACT,
+    fn: "noop",
+    args: [contractAddress, secondArg],
+  };
+
+  const callVariants: Array<{ name: string; call: ContractCall }> = [
+    { name: "the function name", call: { ...baseCall, fn: "noopTwo" } },
+    {
+      name: "a single argument byte",
+      call: { ...baseCall, args: [contractAddress, nativeToScVal(10n, { type: "i128" })] },
+    },
+    {
+      name: "i128 versus u128 for the same value",
+      call: { ...baseCall, args: [contractAddress, nativeToScVal(9n, { type: "u128" })] },
+    },
+    { name: "the address type", call: { ...baseCall, args: [samePayloadAccount, secondArg] } },
+    { name: "an address byte", call: { ...baseCall, args: [otherAccount, secondArg] } },
+    { name: "the argument order", call: { ...baseCall, args: [secondArg, contractAddress] } },
+  ];
+
+  for (const { name, call } of callVariants) {
+    it(`re-simulates when only ${name} differs`, async () => {
+      const harness = countingHarness();
+      const interceptor = build(harness);
+
+      await interceptor.check(baseCall);
+      assert.equal(harness.simulations, 2);
+      await interceptor.check(baseCall);
+      assert.equal(harness.simulations, 2); // the identical call hits
+
+      await interceptor.check(call);
+      assert.equal(harness.simulations, 4); // the variation misses
+      await interceptor.check(call);
+      assert.equal(harness.simulations, 4); // and then hits its own entry
+
+      await interceptor.check(baseCall);
+      assert.equal(harness.simulations, 4); // the original entry is untouched
+    });
+  }
+
+  it("treats a policy revision change as a different key", async () => {
+    const harness = countingHarness();
+    let revision: 1 | 2 | "1" = 1;
+    const interceptor = build(harness, {}, { ttlMs: 5_000, policyRevision: () => revision });
+
+    await interceptor.check(CALL);
+    assert.equal(harness.simulations, 2);
+
+    revision = 2;
+    await interceptor.check(CALL);
+    assert.equal(harness.simulations, 4); // an ordinary revision bump misses
+    await interceptor.check(CALL);
+    assert.equal(harness.simulations, 4);
+
+    revision = "1";
+    await interceptor.check(CALL);
+    assert.equal(harness.simulations, 6); // `1` and `"1"` must not alias
+    await interceptor.check(CALL);
+    assert.equal(harness.simulations, 6);
+  });
+
+  it("re-simulates a key evicted by maxEntries instead of aliasing another entry", async () => {
+    const harness = countingHarness();
+    const interceptor = build(harness, {}, { ttlMs: 5_000, maxEntries: 1 });
+    const other: ContractCall = {
+      contract: CONTRACT,
+      fn: "noop",
+      args: [nativeToScVal(1n, { type: "i128" })],
+    };
+
+    await interceptor.check(CALL);
+    assert.equal(harness.simulations, 2);
+    await interceptor.check(other);
+    assert.equal(harness.simulations, 4); // CALL is evicted to make room
+
+    await interceptor.check(CALL);
+    assert.equal(harness.simulations, 6); // the evicted key misses, not aliases
+    assert.equal(interceptor.getCacheStats().size, 1);
   });
 });

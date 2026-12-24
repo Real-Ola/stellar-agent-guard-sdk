@@ -64,7 +64,7 @@ Reading the numbers:
 
 ## Why there is no CI gate
 
-CI runs `npm run bench` informationally and never fails the build on wall-time
+CI runs `npm run bench:compare` informationally and never fails the build on wall-time
 (`.github/workflows/ci.yml`, the `decode-path benchmarks (informational)` step,
 `continue-on-error: true`). Shared GitHub runners have noisy, virtualised CPUs,
 a shared L2 cache, and neighbours running unrelated work; a timing threshold
@@ -72,6 +72,25 @@ derived from any committed baseline would flake on exactly the runner class CI
 uses. The honest use of a benchmark is a before/after comparison recorded in a
 PR's description, on a machine where the only thing that changed is the code.
 
-When a change to the decode path needs a number, run `npm run bench` before and
-after on the same machine and quote both in the PR — do not trust the committed
-baseline across machines.
+## Automated comparison & tolerance model (issue #495)
+
+To catch regressions without manually inspecting raw console outputs:
+
+```bash
+npm run bench:compare
+```
+
+1. **Repeated Samples & Spread:** `bench:compare` runs `tinybench` with `iterations >= 5` (`MIN_BENCHMARK_SAMPLES = 5`) and records the median (`p50`), the Median Absolute Deviation (`MAD`) spread, and the sample count (`n`).
+2. **Deterministic Variance-Band Rule:**
+   - **Minimum sample refusal:** If `n < 5`, the script refuses to issue a pass/regression verdict (`insufficient-samples`).
+   - **Band overlap => no regression:** The current variance band is `[median - 2×MAD, median + 2×MAD]` (clamped at `0`) and the baseline tolerance band is `[baseline × (1 - 0.50), baseline × (1 + 0.50)]`. When the two bands overlap, the script declares **no regression** and explicitly states that the bands overlap.
+   - **Separated bands => regression / faster:** A regression is flagged only when the entire current variance band lies strictly above the baseline tolerance band (`currentLow > baselineHigh`), and a speedup is flagged when it lies strictly below (`currentHigh < baselineLow`).
+3. **Limits of the Rule:**
+   - MAD is non-parametric and resilient to isolated outliers, but it assumes roughly unimodal latency distributions; bimodal GC pauses or sustained CPU throttling on shared runners can widen `2×MAD` enough to mask a real small regression inside the overlap band.
+   - A 50% baseline tolerance still reflects shared-runner noise rather than tight hardware bounds. Treat `bench:compare` as a coarse advisory signal, and use before/after runs on dedicated hardware when validating micro-optimizations.
+4. **Advisory, Never Gating:** The step is strictly informational (`continue-on-error: true`). Timing noise will never redden a PR build or block merges.
+5. **Explicit Re-baselining:** To update the committed baseline numbers when code optimizations land:
+   ```bash
+   npm run bench:rebaseline -- --reason="Optimized ScVal Vec traversal in decodePolicy"
+   ```
+   An explicit `--reason` argument is required, ensuring any baseline change is accompanied by a documented, reviewed justification.

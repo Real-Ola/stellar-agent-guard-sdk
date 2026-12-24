@@ -5,18 +5,30 @@
  * driven by a controllable fake so "three beats" is exact rather than flaky.
  */
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
-import { Keypair } from "@stellar/stellar-sdk";
+import { Account, Keypair, nativeToScVal, type rpc } from "@stellar/stellar-sdk";
 import {
+  heartbeat,
+  readGuardStatus,
+  HEARTBEAT_STATE_STORE_VERSION,
   HeartbeatBlockedError,
   HeartbeatDryRunError,
   HeartbeatIntervalError,
+  HeartbeatStateStoreError,
+  InMemoryHeartbeatStateStore,
+  JsonFileHeartbeatStateStore,
   isRetryableHeartbeatFailure,
   startHeartbeat,
   type HeartbeatBeat,
+  type HeartbeatLateBeat,
   type HeartbeatOptions,
+  type HeartbeatState,
+  type HeartbeatStateStore,
 } from "../../src/heartbeat.ts";
-import { BroadcastError, SimulationError } from "../../src/errors.ts";
+import { BroadcastError, SignerTimeoutError, SimulationError } from "../../src/errors.ts";
 import { RpcTimeoutError, type InvokeOutcome } from "../../src/invoke.ts";
 import { GuardBlockedError } from "../../src/reasons.ts";
 import type { PolicyConfig } from "../../src/policy.ts";
@@ -738,6 +750,16 @@ describe("startHeartbeat input validation (issue #341)", () => {
       );
     }
   });
+
+  it("rejects an unusable signerTimeoutMs", async () => {
+    for (const signerTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+      await assert.rejects(
+        startHeartbeat(baseOptions({ signerTimeoutMs })),
+        (error: unknown) =>
+          error instanceof RangeError && /signerTimeoutMs/.test((error as Error).message),
+      );
+    }
+  });
 });
 
 /**
@@ -1133,5 +1155,762 @@ describe("startHeartbeat outcome classification (issue #292)", () => {
     assert.equal(handle.lastBeatAt, 1_200);
 
     await handle.stop();
+  });
+});
+
+/**
+ * A submitted-but-unconfirmed heartbeat (issue #299).
+ *
+ * The transaction was broadcast and the guard may well have accepted it — only
+ * the confirmation polling ran out of budget. Counting it as a beat would claim
+ * success for an unconfirmed heartbeat; retrying it would risk beating twice.
+ * It is therefore reported once, as a `BroadcastError` carrying the hash so an
+ * operator can reconcile it out of band, and it is never counted and never
+ * retried within the same beat.
+ */
+describe("startHeartbeat pending outcome (issue #299)", () => {
+  const HASH = "d".repeat(64);
+
+  const pendingOutcome: InvokeOutcome = {
+    kind: "pending",
+    transactionHash: HASH,
+    submission: {
+      hash: HASH,
+      status: "TIMEOUT",
+      ledger: null,
+      failure: null,
+      events: [],
+    },
+    detail: `transaction ${HASH} submitted but unconfirmed after 2 poll attempt(s)`,
+    guidance: "Do not rebroadcast without querying transaction status.",
+  };
+
+  it("reports a pending beat once and does not count it", async () => {
+    const clock = fakeClock();
+    const errors: unknown[] = [];
+    const beats: HeartbeatBeat[] = [];
+
+    const handle = await startHeartbeat(
+      baseOptions({
+        now: clock.now,
+        wait: clock.wait,
+        graceSecs: 30,
+        submit: async () => ({ outcome: pendingOutcome }),
+        onBeat: (beat) => beats.push(beat),
+        onError: (error) => errors.push(error),
+      }),
+    );
+
+    await clock.tick();
+
+    assert.equal(beats.length, 0, "an unconfirmed heartbeat is not a beat");
+    assert.equal(handle.lastBeatAt, null, "lastBeatAt must not advance");
+    assert.equal(errors.length, 1, "the pending outcome is reported exactly once");
+    // A `BroadcastError` carrying the hash: the operator's handle for
+    // reconciling the transaction that may still land.
+    assert.ok(errors[0] instanceof BroadcastError);
+    assert.equal((errors[0] as BroadcastError).transactionHash, HASH);
+    assert.match((errors[0] as BroadcastError).message, /submitted but unconfirmed/);
+
+    await handle.stop();
+  });
+
+  it("does not retry a pending beat within the same submission", async () => {
+    const clock = fakeClock();
+    const errors: unknown[] = [];
+    let submissions = 0;
+
+    const handle = await startHeartbeat(
+      baseOptions({
+        now: clock.now,
+        wait: clock.wait,
+        graceSecs: 30,
+        submit: async () => {
+          submissions += 1;
+          return { outcome: pendingOutcome };
+        },
+        onError: (error) => errors.push(error),
+      }),
+    );
+
+    await clock.tick();
+
+    assert.equal(submissions, 1, "pending is not retryable: no rebroadcast");
+    assert.equal(errors.length, 1);
+    assert.ok(errors[0] instanceof BroadcastError);
+
+    await handle.stop();
+  });
+});
+
+describe("heartbeat() one-shot (issue #75)", () => {
+  const allowed = (hash: string, ledger: number | null = 42): InvokeOutcome =>
+    ({
+      kind: "allowed",
+      submission: { hash, status: "SUCCESS", ledger, failure: null, events: [] },
+    }) as InvokeOutcome;
+
+  /** A mock RPC server: `status()` simulates to a native map, nothing else is needed. */
+  function statusServer(status: Record<string, unknown> | "error" | "empty") {
+    const agent = Keypair.random();
+    const server = {
+      getAccount: async () => new Account(agent.publicKey(), "1"),
+      simulateTransaction: async () => {
+        if (status === "error") return { error: "HostError: boom", events: [] };
+        if (status === "empty") return { result: {}, events: [] };
+        return { result: { retval: nativeToScVal(status) }, events: [] };
+      },
+    } as unknown as rpc.Server;
+    return { agent, server };
+  }
+
+  /** Run `heartbeat()` with the submission step resolved to a canned outcome. */
+  const heartbeatWith = (
+    outcome: InvokeOutcome,
+    agent: Keypair,
+    server: rpc.Server,
+    extra: { verify?: boolean } = {},
+  ) =>
+    heartbeat({
+      server,
+      guard: GUARD,
+      signer: agent,
+      submit: async () => ({ outcome }),
+      ...extra,
+    });
+
+  const liveStatus = {
+    has_policy: true,
+    admin_frozen: false,
+    heartbeat_expired: false,
+    last_heartbeat: 1_700_000_000n,
+    now: 1_700_000_005n,
+  };
+
+  it("reads status() through the simulation path and decodes it", async () => {
+    const { agent, server } = statusServer(liveStatus);
+    const status = await readGuardStatus({ server, guard: GUARD, source: agent.publicKey() });
+    assert.equal(status.has_policy, true);
+    assert.equal(BigInt(status.last_heartbeat), 1_700_000_000n);
+  });
+
+  it("surfaces a failed status simulation as a SimulationError", async () => {
+    const { agent, server } = statusServer("error");
+    await assert.rejects(
+      readGuardStatus({ server, guard: GUARD, source: agent.publicKey() }),
+      SimulationError,
+    );
+    const empty = statusServer("empty");
+    await assert.rejects(
+      readGuardStatus({ server: empty.server, guard: GUARD, source: empty.agent.publicKey() }),
+      SimulationError,
+    );
+  });
+
+  it("reports the transaction hash and verifies LastHeartbeat from the status re-read", async () => {
+    const { agent, server } = statusServer(liveStatus);
+    const result = await heartbeatWith(allowed("abc123"), agent, server);
+    assert.equal(result.transactionHash, "abc123");
+    assert.equal(result.ledger, 42);
+    assert.equal(result.verified, true);
+    assert.equal(result.lastHeartbeat, 1_700_000_000n);
+  });
+
+  it("reports an unconfirmed (not failed) heartbeat when the status re-read fails", async () => {
+    const { agent, server } = statusServer("error");
+    const result = await heartbeatWith(allowed("def456"), agent, server);
+    assert.equal(result.transactionHash, "def456");
+    assert.equal(result.status, null);
+    assert.equal(result.verified, false);
+  });
+
+  it("does not verify a zero LastHeartbeat or an expired switch", async () => {
+    const zero = statusServer({ ...liveStatus, last_heartbeat: 0n });
+    assert.equal((await heartbeatWith(allowed("a"), zero.agent, zero.server)).verified, false);
+    const expired = statusServer({ ...liveStatus, heartbeat_expired: true });
+    assert.equal(
+      (await heartbeatWith(allowed("b"), expired.agent, expired.server)).verified,
+      false,
+    );
+  });
+
+  it("drives the real submit path: build -> invoke, surfacing a pipeline failure", async () => {
+    const agent = Keypair.random();
+    const server = {
+      getAccount: async () => {
+        throw new Error("rpc unreachable");
+      },
+    } as unknown as rpc.Server;
+    await assert.rejects(heartbeat({ server, guard: GUARD, signer: agent }));
+  });
+
+  it("requires a source for an AgentSigner, which cannot pay fees", async () => {
+    const signer = { signDigest: async () => new Uint8Array(64) } as never;
+    await assert.rejects(
+      heartbeat({ server: {} as rpc.Server, guard: GUARD, signer }),
+      /requires `source`/,
+    );
+  });
+
+  it("skips the re-read when verify is false", async () => {
+    const { agent, server } = statusServer("error");
+    const result = await heartbeatWith(allowed("c"), agent, server, { verify: false });
+    assert.equal(result.status, null);
+    assert.equal(result.lastHeartbeat, null);
+  });
+
+  it("maps heartbeat_expired to a HeartbeatBlockedError with the contract's guidance", async () => {
+    const { agent, server } = statusServer(liveStatus);
+    const blocked = {
+      kind: "blocked",
+      reason: "heartbeat_expired",
+      detail: "late",
+      diagnosticEvents: [],
+    } as InvokeOutcome;
+    await assert.rejects(heartbeatWith(blocked, agent, server), (error: unknown) => {
+      assert.ok(error instanceof HeartbeatBlockedError);
+      assert.equal(error.reason, "heartbeat_expired");
+      assert.match(error.message, /dead-man switch fired/);
+      assert.match(error.message, /unfreeze/);
+      return true;
+    });
+  });
+
+  it("maps admin_frozen to a HeartbeatBlockedError", async () => {
+    const { agent, server } = statusServer(liveStatus);
+    const blocked = {
+      kind: "blocked",
+      reason: "admin_frozen",
+      detail: "frozen",
+      diagnosticEvents: [],
+    } as InvokeOutcome;
+    await assert.rejects(heartbeatWith(blocked, agent, server), (error: unknown) => {
+      assert.ok(error instanceof HeartbeatBlockedError);
+      assert.equal(error.reason, "admin_frozen");
+      return true;
+    });
+  });
+
+  it("throws for dry-run, pending and error outcomes instead of returning a result", async () => {
+    const { agent, server } = statusServer(liveStatus);
+    const dry = {
+      kind: "dry_run",
+      verdict: "admissible",
+      reason: null,
+      detail: null,
+    } as unknown as InvokeOutcome;
+    await assert.rejects(heartbeatWith(dry, agent, server), HeartbeatDryRunError);
+    const pending = {
+      kind: "pending",
+      transactionHash: "p1",
+      detail: "unconfirmed",
+    } as unknown as InvokeOutcome;
+    await assert.rejects(heartbeatWith(pending, agent, server), BroadcastError);
+    const failed = new SimulationError("rpc down", { stage: "simulate" });
+    const errored = { kind: "error", error: failed } as unknown as InvokeOutcome;
+    await assert.rejects(heartbeatWith(errored, agent, server), (e: unknown) => e === failed);
+  });
+});
+
+describe("signer timeout retry classification (issue #472)", () => {
+  it("never retries a SignerTimeoutError as a transient heartbeat failure", () => {
+    const timeout = new SignerTimeoutError({ timeoutMs: 25 });
+    assert.equal(isRetryableHeartbeatFailure(timeout), false);
+    assert.equal(
+      isRetryableHeartbeatFailure(
+        new RpcTimeoutError({ stage: "invoke", aborted: false, timeoutMs: 25 }),
+      ),
+      true,
+    );
+  });
+});
+
+describe("startHeartbeat onLateBeat (issue #463)", () => {
+  it("does not fire for an on-time beat or jitter within maxSkewMs", async () => {
+    const clock = fakeClock();
+    const late: HeartbeatLateBeat[] = [];
+    const handle = await startHeartbeat(
+      baseOptions({
+        now: clock.now,
+        wait: clock.wait,
+        maxSkewMs: 100,
+        onLateBeat: (beat) => late.push(beat),
+      }),
+    );
+
+    await clock.tick(); // t=0, due=0
+    clock.advanceTo(1050);
+    await clock.tick(); // t=1050, due=1000 → 50ms of tolerated jitter
+    assert.deepEqual(late, []);
+    assert.equal(handle.missedBeats, 0);
+    await handle.stop();
+  });
+
+  it("fires after a late beat with the slot deadline and live missedBeats", async () => {
+    const clock = fakeClock();
+    const late: HeartbeatLateBeat[] = [];
+    const handle = await startHeartbeat(
+      baseOptions({
+        now: clock.now,
+        wait: clock.wait,
+        maxSkewMs: 100,
+        onLateBeat: (beat) => late.push(beat),
+      }),
+    );
+
+    await clock.tick(); // first beat on time
+    clock.advanceTo(5000);
+    await clock.tick(); // due at t=1000, fired at t=5000
+
+    assert.deepEqual(late, [
+      { at: 5000, lateMs: 4000, deadline: 1000, missedBeats: handle.missedBeats },
+    ]);
+    assert.equal(handle.missedBeats, 5);
+    await handle.stop();
+  });
+
+  it("fires when the late submission fails, without swallowing the error", async () => {
+    const clock = fakeClock();
+    const late: HeartbeatLateBeat[] = [];
+    const errors: unknown[] = [];
+    let submissions = 0;
+    const handle = await startHeartbeat(
+      baseOptions({
+        now: clock.now,
+        wait: clock.wait,
+        maxSkewMs: 100,
+        onLateBeat: (beat) => late.push(beat),
+        onError: (error) => errors.push(error),
+        submit: async () => {
+          submissions += 1;
+          if (submissions === 2) throw new Error("rpc down");
+          return {};
+        },
+      }),
+    );
+
+    await clock.tick();
+    clock.advanceTo(5000);
+    await clock.tick();
+
+    assert.equal(late.length, 1);
+    assert.equal(errors.length, 1);
+    assert.equal(late[0]!.missedBeats, handle.missedBeats);
+    await handle.stop();
+  });
+
+  it("isolates a throwing onLateBeat callback", async () => {
+    const clock = fakeClock();
+    let submissions = 0;
+    const handle = await startHeartbeat(
+      baseOptions({
+        now: clock.now,
+        wait: clock.wait,
+        maxSkewMs: 100,
+        onLateBeat: () => {
+          throw new Error("observer bug");
+        },
+        submit: async () => {
+          submissions += 1;
+          return {};
+        },
+      }),
+    );
+
+    await clock.tick();
+    clock.advanceTo(5000);
+    await clock.tick();
+    await clock.tick(); // the loop is still alive after the throwing callback
+
+    assert.equal(submissions, 3);
+    await handle.stop();
+  });
+});
+
+describe("startHeartbeat stateStore (issue #462)", () => {
+  it("restores the previous beat, reports restart lateness and saves only accepted beats", async () => {
+    const clock = fakeClock();
+    clock.advanceTo(905_000);
+    const restored: HeartbeatState = { at: 900_000, ledger: 42 };
+    const saved: HeartbeatState[] = [];
+    const store: HeartbeatStateStore = {
+      load: async () => restored,
+      save: async (state) => {
+        saved.push(state);
+      },
+    };
+    const late: HeartbeatLateBeat[] = [];
+    let submissions = 0;
+
+    const handle = await startHeartbeat(
+      baseOptions({
+        now: clock.now,
+        wait: clock.wait,
+        stateStore: store,
+        onLateBeat: (beat) => late.push(beat),
+        submit: async () => {
+          submissions += 1;
+          return { ledger: 43 };
+        },
+      }),
+    );
+
+    assert.equal(handle.lastBeatAt, 900_000, "the handle reports the previous accepted beat");
+    assert.deepEqual(late, [{ at: 905_000, lateMs: 4_000, deadline: 901_000, missedBeats: 5 }]);
+    assert.equal(submissions, 0, "the restored cadence is anchored to the previous beat");
+
+    await clock.tick(); // t=906_000, one interval after the restored beat
+    assert.equal(submissions, 1);
+    assert.deepEqual(saved, [{ at: 906_000, ledger: 43 }]);
+    assert.equal(handle.lastBeatAt, 906_000);
+    await handle.stop();
+  });
+
+  it("never blocks a beat on a load or save failure and warns about both", async () => {
+    const clock = fakeClock();
+    const warnings: string[] = [];
+    let submissions = 0;
+    const store: HeartbeatStateStore = {
+      load: async () => {
+        throw new Error("read failed");
+      },
+      save: async () => {
+        throw new Error("write failed");
+      },
+    };
+
+    const handle = await startHeartbeat(
+      baseOptions({
+        now: clock.now,
+        wait: clock.wait,
+        stateStore: store,
+        onWarning: (message) => warnings.push(message),
+        submit: async () => {
+          submissions += 1;
+          return {};
+        },
+      }),
+    );
+
+    await clock.tick();
+    await flush();
+    await flush();
+    assert.equal(submissions, 1);
+    assert.ok(warnings.some((message) => /load failed.*read failed/.test(message)));
+    assert.ok(warnings.some((message) => /save failed.*write failed/.test(message)));
+
+    await clock.tick();
+    assert.equal(submissions, 2);
+    await handle.stop();
+  });
+
+  it("persists only accepted outcomes, never a refusal or a dry run", async () => {
+    const clock = fakeClock();
+    const saved: HeartbeatState[] = [];
+    const store: HeartbeatStateStore = {
+      load: async () => null,
+      save: async (state) => {
+        saved.push(state);
+      },
+    };
+    const blocked: InvokeOutcome = {
+      kind: "blocked",
+      reason: "paused",
+      detail: "policy paused",
+      diagnosticEvents: [],
+    };
+    let attempts = 0;
+
+    const handle = await startHeartbeat(
+      baseOptions({
+        now: clock.now,
+        wait: clock.wait,
+        stateStore: store,
+        submit: async () => {
+          attempts += 1;
+          return attempts === 1 ? { outcome: blocked } : {};
+        },
+      }),
+    );
+
+    await clock.tick();
+    assert.deepEqual(saved, []);
+    await clock.tick();
+    assert.deepEqual(saved, [{ at: 1000 }]);
+    await handle.stop();
+  });
+
+  it("provides a copy-on-read in-memory store", () => {
+    const store = new InMemoryHeartbeatStateStore();
+    assert.equal(store.load(), null);
+    store.save({ at: 10, ledger: 2 });
+    const loaded = store.load()!;
+    loaded.at = 999;
+    assert.deepEqual(store.load(), { at: 10, ledger: 2 });
+    store.clear();
+    assert.equal(store.load(), null);
+  });
+});
+
+/**
+ * Stop idempotency and concurrency (issue #682).
+ *
+ * `stop()` returns a documented result and is safe to call twice, concurrently,
+ * or after a beat failed fatally. No call may send an extra beat, throw an
+ * unexpected error, or leave an unhandled rejection.
+ */
+describe("startHeartbeat stop idempotency and concurrency (issue #682)", () => {
+  it("double stop returns the same completed result and sends no extra beat", async () => {
+    const clock = fakeClock();
+    let submissions = 0;
+    const handle = await startHeartbeat(
+      baseOptions({
+        now: clock.now,
+        wait: clock.wait,
+        submit: async () => {
+          submissions += 1;
+        },
+      }),
+    );
+
+    await clock.tick();
+    assert.equal(submissions, 1);
+
+    const first = await handle.stop();
+    const second = await handle.stop();
+    assert.deepEqual(first, { reason: "completed", settled: true });
+    assert.deepEqual(second, first);
+    assert.equal(handle.stopped, true);
+    assert.equal(submissions, 1, "no beat is sent after stop()");
+
+    await clock.tick();
+    assert.equal(submissions, 1);
+  });
+
+  it("concurrent stops during an in-flight beat all resolve and send at most one final beat", async () => {
+    const clock = fakeClock();
+    let submissions = 0;
+    const handle = await startHeartbeat(
+      baseOptions({
+        now: clock.now,
+        wait: clock.wait,
+        submit: (_beat, context) => {
+          submissions += 1;
+          return new Promise((resolve) => {
+            context.signal.addEventListener("abort", () => resolve({}), { once: true });
+          });
+        },
+      }),
+    );
+
+    await clock.tick();
+    assert.equal(submissions, 1, "the beat is in flight");
+
+    const stops = [handle.stop(), handle.stop(), handle.stop()];
+    assert.equal(stops[0], stops[1], "concurrent stops share one operation");
+    const results = await Promise.all(stops);
+    for (const result of results) {
+      assert.equal(result.reason, "completed");
+      assert.equal(result.settled, true);
+    }
+    assert.deepEqual(results[1], results[0]);
+    assert.equal(submissions, 1, "concurrent stops send at most one final beat");
+    assert.equal(handle.stopped, true);
+  });
+
+  it("stop after a fatal beat error still resolves, and a second stop does too", async () => {
+    const clock = fakeClock();
+    let submissions = 0;
+    const errors: unknown[] = [];
+    const handle = await startHeartbeat(
+      baseOptions({
+        now: clock.now,
+        wait: clock.wait,
+        onError: (error) => errors.push(error),
+        submit: async () => {
+          submissions += 1;
+          throw new Error("fatal submission error");
+        },
+      }),
+    );
+
+    await clock.tick();
+    assert.equal(submissions, 1);
+    assert.equal(errors.length, 1, "the failure went to onError, not stop()");
+
+    const first = await handle.stop();
+    const second = await handle.stop();
+    assert.deepEqual(first, { reason: "completed", settled: true });
+    assert.deepEqual(second, first);
+    assert.equal(scheduleLength(), 0);
+    assert.equal(submissions, 1);
+
+    function scheduleLength(): number {
+      return clock.pending;
+    }
+  });
+
+  it("stop resolves on a handle that already gave up through its abort signal", async () => {
+    const clock = fakeClock();
+    const controller = new AbortController();
+    controller.abort();
+    let submissions = 0;
+
+    const handle = await startHeartbeat(
+      baseOptions({
+        now: clock.now,
+        wait: clock.wait,
+        signal: controller.signal,
+        submit: async () => {
+          submissions += 1;
+        },
+      }),
+    );
+
+    assert.equal(handle.stopped, true);
+    const first = await handle.stop();
+    const second = await handle.stop();
+    assert.deepEqual(first, { reason: "completed", settled: true });
+    assert.deepEqual(second, first);
+    assert.equal(submissions, 0);
+  });
+});
+describe("JsonFileHeartbeatStateStore (issue #680)", () => {
+  function tempStorePath(): { dir: string; path: string; cleanup: () => void } {
+    const dir = mkdtempSync(join(tmpdir(), "stellar-agent-guard-heartbeat-"));
+    return {
+      dir,
+      path: join(dir, "nested", "heartbeat-state.json"),
+      cleanup: () => rmSync(dir, { recursive: true, force: true }),
+    };
+  }
+
+  it("survives a simulated restart and keeps the cadence anchored to the saved beat", async () => {
+    const { path, cleanup } = tempStorePath();
+    try {
+      const first = new JsonFileHeartbeatStateStore({ path });
+      assert.equal(await first.load(), null, "a missing file is first-run state");
+      await first.save({ at: 900_000, ledger: 42 });
+
+      // Simulated restart: a brand-new store instance reads the same path.
+      const restarted = new JsonFileHeartbeatStateStore({ path });
+      assert.deepEqual(await restarted.load(), { at: 900_000, ledger: 42 });
+
+      const clock = fakeClock();
+      clock.advanceTo(905_000);
+      const late: HeartbeatLateBeat[] = [];
+      let submissions = 0;
+      const handle = await startHeartbeat(
+        baseOptions({
+          now: clock.now,
+          wait: clock.wait,
+          stateStore: restarted,
+          onLateBeat: (beat) => late.push(beat),
+          submit: async () => {
+            submissions += 1;
+            return { ledger: 43 };
+          },
+        }),
+      );
+
+      assert.equal(handle.lastBeatAt, 900_000);
+      assert.equal(submissions, 0);
+      assert.deepEqual(late, [{ at: 905_000, lateMs: 4_000, deadline: 901_000, missedBeats: 5 }]);
+
+      await clock.tick();
+      await flush();
+      await handle.stop();
+
+      // The checkpoint write runs off the beat loop, so wait for the atomic
+      // rename to land before a fresh process reads it (slow on Windows).
+      const afterRestart = new JsonFileHeartbeatStateStore({ path });
+      let persisted = await afterRestart.load();
+      const waitUntil = Date.now() + 2_000;
+      while (persisted?.ledger !== 43 && Date.now() < waitUntil) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        persisted = await afterRestart.load();
+      }
+      assert.deepEqual(persisted, { at: 906_000, ledger: 43 });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("writes a versioned document atomically and leaves no temporary files", async () => {
+    const { dir, path, cleanup } = tempStorePath();
+    try {
+      const store = new JsonFileHeartbeatStateStore({ path });
+      await store.save({ at: 1234, ledger: 7 });
+      const document = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+      assert.equal(document.version, HEARTBEAT_STATE_STORE_VERSION);
+      assert.equal(document.at, 1234);
+      assert.equal(document.ledger, 7);
+      assert.deepEqual(readdirSync(join(dir, "nested")), ["heartbeat-state.json"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("fails with a typed error on a corrupt file unless recoverCorrupt is set", async () => {
+    const { path, cleanup } = tempStorePath();
+    try {
+      for (const contents of [
+        "{not json",
+        JSON.stringify({ version: 999, at: 1 }),
+        JSON.stringify({ version: HEARTBEAT_STATE_STORE_VERSION, at: "bad" }),
+        JSON.stringify([HEARTBEAT_STATE_STORE_VERSION]),
+      ]) {
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, contents, "utf8");
+        const store = new JsonFileHeartbeatStateStore({ path });
+        await assert.rejects(
+          store.load(),
+          (error: unknown) => {
+            assert(error instanceof HeartbeatStateStoreError);
+            assert.equal(error.path, path);
+            assert.equal(error.code, "EHEARTBEATSTATE");
+            return true;
+          },
+          `corrupt contents: ${contents}`,
+        );
+      }
+
+      const recovering = new JsonFileHeartbeatStateStore({ path, recoverCorrupt: true });
+      assert.equal(await recovering.load(), null);
+      await recovering.save({ at: 55, ledger: 9 });
+      assert.deepEqual(await recovering.load(), { at: 55, ledger: 9 });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("serializes concurrent saves on one instance so the last queued save wins", async () => {
+    const { path, cleanup } = tempStorePath();
+    try {
+      const store = new JsonFileHeartbeatStateStore({ path });
+      const states: HeartbeatState[] = [];
+      for (let index = 1; index <= 8; index += 1) {
+        states.push({ at: index * 1000, ledger: index });
+      }
+      await Promise.all(states.map((state) => store.save(state)));
+      const loaded = await store.load();
+      assert.deepEqual(loaded, states[states.length - 1]);
+      const doc = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+      assert.equal(doc.version, HEARTBEAT_STATE_STORE_VERSION);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("rejects unusable options and invalid heartbeat state values", async () => {
+    assert.throws(() => new JsonFileHeartbeatStateStore({ path: "" }), TypeError);
+    const { path, cleanup } = tempStorePath();
+    try {
+      const store = new JsonFileHeartbeatStateStore({ path });
+      await assert.rejects(store.save({ at: Number.NaN }), TypeError);
+      await assert.rejects(store.save({ at: 1, ledger: Number.POSITIVE_INFINITY }), TypeError);
+    } finally {
+      cleanup();
+    }
   });
 });
