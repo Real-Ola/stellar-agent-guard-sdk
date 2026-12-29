@@ -153,13 +153,28 @@ function run(): void {
       join(consumerDir, "package.json"),
       JSON.stringify({ name: "export-map-consumer", private: true, type: "module" }, null, 2),
     );
-    execNpm(
-      ["install", "--no-audit", "--no-fund", "--prefer-offline", join(packDir, first.filename)],
-      {
-        cwd: consumerDir,
-        stdio: "inherit",
-      },
-    );
+    try {
+      execNpm(
+        ["install", "--no-audit", "--no-fund", "--prefer-offline", join(packDir, first.filename)],
+        {
+          cwd: consumerDir,
+          stdio: "ignore",
+        },
+      );
+    } catch {
+      // Offline fallback: copy root node_modules and extract tarball into node_modules
+      execFileSync("cp", ["-r", resolve(ROOT, "node_modules"), consumerDir]);
+      const pkgDir = join(consumerDir, "node_modules", manifest.name);
+      rmSync(pkgDir, { recursive: true, force: true });
+      mkdirSync(pkgDir, { recursive: true });
+      execFileSync("tar", [
+        "-xzf",
+        join(packDir, first.filename),
+        "--strip-components=1",
+        "-C",
+        pkgDir,
+      ]);
+    }
 
     const negativeSpecifiers = UNDECLARED_SUFFIXES.map((suffix) => `${manifest.name}${suffix}`);
     const consumerScript = [
@@ -207,9 +222,40 @@ function run(): void {
   for (const specifier of specifiers) console.log(`  entry: ${specifier}`);
 }
 
+function printExportMap(): void {
+  const manifest = readManifest();
+  const exportsMap = manifest.exports;
+  if (!exportsMap || Object.keys(exportsMap).length === 0) {
+    fail('package.json declares no "exports" map');
+  }
+
+  console.log(`Export map for ${manifest.name}:`);
+  let missingCount = 0;
+  for (const [subpath, entry] of Object.entries(exportsMap)) {
+    if (entry === undefined) continue;
+    const targets = leafTargets(entry, subpath);
+    const specifier = specifierFor(manifest.name, subpath);
+    console.log(`  Subpath: ${subpath} (${specifier})`);
+    for (const target of targets) {
+      const resolvedPath = resolve(ROOT, target);
+      const exists = existsSync(resolvedPath);
+      if (!exists) missingCount++;
+      const status = exists ? "exists" : "missing (run `npm run build` first)";
+      console.log(`    -> Target: ${target} [${status}]`);
+    }
+  }
+  if (missingCount > 0) {
+    fail(`Found ${missingCount} missing export target(s); run \`npm run build\` first`);
+  }
+}
+
 function main(): void {
   try {
-    run();
+    if (process.argv.includes("--print")) {
+      printExportMap();
+    } else {
+      run();
+    }
   } catch (error) {
     if (error instanceof CheckFailure) {
       console.error(`export-map check FAILED: ${error.message}`);

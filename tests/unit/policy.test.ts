@@ -15,7 +15,8 @@ import { Address, nativeToScVal, scValToNative, StrKey, xdr } from "@stellar/ste
 import { mulberry32, randomUint } from "./seeded-random.ts";
 import { PolicyDecodeError, PolicyEncodeError } from "../../src/errors.ts";
 import { POLICY_JSON_VERSION, policyFromJson, policyToJson } from "../../src/policy-json.ts";
-import type { CheckResult } from "../../src/policy.ts";
+import type { CheckResult, PolicyRuleId } from "../../src/policy.ts";
+import { POLICY_RULE_REMEDIATIONS, policyRuleRemediation } from "../../src/reasons.ts";
 import {
   decodeCheckResult,
   decodePolicy,
@@ -1140,19 +1141,108 @@ describe("address decoding", () => {
   });
 });
 
+describe("policy rule remediations (issue #474)", () => {
+  const exhaustiveRemediations = POLICY_RULE_REMEDIATIONS satisfies Record<PolicyRuleId, string>;
+
+  const REMEDIATION_PATHS: Record<PolicyRuleId, string> = {
+    invalid_type: "per_tx_cap",
+    missing_field: "dms_grace_secs",
+    invalid_address: "protocols[0].contract",
+    negative_amount: "recipient_window_caps[0].cap",
+    integer_out_of_range: "active_from",
+    window_requires_secs: "window_cap",
+    recipient_cap_requires_window: "recipient_window_caps[0].cap",
+    active_window_inverted: "active_until",
+    empty_vector_noop: "assets",
+    duplicate_asset: "assets[2]",
+    duplicate_recipient: "recipients[1]",
+    duplicate_blocked_recipient: "blocked_recipients[2]",
+    duplicate_protocol: "protocols[0].contract",
+    duplicate_protocol_function: "protocols[0].fns[1]",
+    empty_protocol_functions: "protocols[0].fns",
+    duplicate_recipient_window_cap: "recipient_window_caps[1].recipient",
+    max_recipient_entries_exceeded: "recipients",
+    recipient_conflict: "blocked_recipients[2]",
+    self_as_asset: "assets[0]",
+    self_as_protocol: "protocols[0].contract",
+    self_as_recipient: "recipients[0]",
+    self_as_recipient_cap: "recipient_window_caps[0].recipient",
+  };
+
+  function assertRuleCoverage(record: Readonly<Record<string, string>>): void {
+    assert.deepEqual(Object.keys(record).sort(), POLICY_RULE_IDS.slice().sort());
+  }
+
+  it("covers exactly the 22 declared policy rule ids", () => {
+    assertRuleCoverage(exhaustiveRemediations);
+    assert.equal(Object.keys(exhaustiveRemediations).length, 22);
+  });
+
+  it("rejects a synthetic new rule id in the same record check", () => {
+    const synthetic = {
+      ...exhaustiveRemediations,
+      synthetic_future_rule: "Set the field to a future value.",
+    };
+    assert.throws(() => assertRuleCoverage(synthetic));
+  });
+
+  it("gives every rule one actionable sentence naming the path field without key material", () => {
+    for (const rule of POLICY_RULE_IDS) {
+      const template = POLICY_RULE_REMEDIATIONS[rule];
+      assert.equal(template.split("the field").length - 1, 1, `${rule}: missing field token`);
+      const path = REMEDIATION_PATHS[rule];
+      const remediation = policyRuleRemediation(rule, path);
+      const leaf = path.split(".").at(-1) ?? "";
+      const field = leaf.split("[")[0] ?? "";
+      assert.ok(remediation.trim().length > 0, `${rule}: empty remediation`);
+      assert.ok(remediation.endsWith("."), `${rule}: not one sentence`);
+      assert.equal(remediation.split(".").length - 1, 1, `${rule}: not one sentence`);
+      assert.ok(remediation.includes(field), `${rule}: does not name ${field}`);
+      assert.ok(!remediation.includes("the field"), `${rule}: unsubstituted field token`);
+      assert.doesNotMatch(remediation, /\b[SGC][A-Z2-7]{55}\b/, `${rule}: contains key material`);
+    }
+  });
+
+  it("never interpolates a path that looks like a secret key", () => {
+    const secret = `S${"A".repeat(55)}`;
+    const remediation = policyRuleRemediation("invalid_type", secret);
+    assert.ok(!remediation.includes(secret));
+    assert.equal(remediation, "Set policy to the value type the policy expects.");
+  });
+
+  it("attaches each failure's remediation from its rule and path", () => {
+    const failures = validateGuardPolicy({
+      ...samplePolicy(),
+      per_tx_cap: "bad" as unknown as bigint,
+      assets: ["bad"],
+      protocols: [{ contract: TOKEN, fns: [] }],
+      recipients: [RECIPIENT, RECIPIENT],
+      active_from: 2n,
+      active_until: 1n,
+    });
+    assert.ok(failures.length > 0);
+    for (const failure of failures) {
+      assert.equal(failure.remediation, policyRuleRemediation(failure.rule, failure.path));
+    }
+  });
+});
+
 describe("validateGuardPolicy (SPEC §8)", () => {
-  it("passes parity check against vendored policy-rule-ids.json fixture", async () => {
+  it("matches the contract fixture plus the SDK-only wire-range rule", async () => {
     const fixturePath = new URL("../fixtures/policy-rule-ids.json", import.meta.url);
     const content = JSON.parse(await readFile(fixturePath, "utf-8")) as {
       rules: Array<{ id: string; specSection: string; description: string }>;
     };
     const fixtureIds = content.rules.map((r) => r.id).sort();
-    const declaredIds = [...POLICY_RULE_IDS].sort();
+    const declaredIds = [...POLICY_RULE_IDS]
+      .filter((rule) => rule !== "integer_out_of_range")
+      .sort();
     assert.deepEqual(
       declaredIds,
       fixtureIds,
-      "POLICY_RULE_IDS must exactly match vendored fixture both ways",
+      "SPEC rule ids must exactly match the vendored contract fixture",
     );
+    assert.ok(POLICY_RULE_IDS.includes("integer_out_of_range"));
   });
 
   it("returns zero failures for a valid policy", () => {
@@ -1162,21 +1252,17 @@ describe("validateGuardPolicy (SPEC §8)", () => {
 
   describe("type integrity & missing fields", () => {
     it("rejects non-object inputs", () => {
-      assert.deepEqual(validateGuardPolicy(null), [
-        { path: "policy", rule: "invalid_type", message: "policy must be a non-null object" },
-      ]);
-      assert.deepEqual(validateGuardPolicy(undefined), [
-        { path: "policy", rule: "invalid_type", message: "policy must be a non-null object" },
-      ]);
-      assert.deepEqual(validateGuardPolicy("not-a-policy"), [
-        { path: "policy", rule: "invalid_type", message: "policy must be a non-null object" },
-      ]);
-      assert.deepEqual(validateGuardPolicy(12345), [
-        { path: "policy", rule: "invalid_type", message: "policy must be a non-null object" },
-      ]);
-      assert.deepEqual(validateGuardPolicy([]), [
-        { path: "policy", rule: "invalid_type", message: "policy must be a non-null object" },
-      ]);
+      const expected = {
+        path: "policy",
+        rule: "invalid_type",
+        message: "policy must be a non-null object",
+        remediation: policyRuleRemediation("invalid_type", "policy"),
+      };
+      assert.deepEqual(validateGuardPolicy(null), [expected]);
+      assert.deepEqual(validateGuardPolicy(undefined), [expected]);
+      assert.deepEqual(validateGuardPolicy("not-a-policy"), [expected]);
+      assert.deepEqual(validateGuardPolicy(12345), [expected]);
+      assert.deepEqual(validateGuardPolicy([]), [expected]);
     });
 
     it("rejects missing required fields", () => {
@@ -1249,6 +1335,77 @@ describe("validateGuardPolicy (SPEC §8)", () => {
         failures.some(
           (f) => f.path === "recipient_window_caps[0].cap" && f.rule === "negative_amount",
         ),
+      );
+    });
+  });
+
+  describe("wire integer bounds", () => {
+    it("accepts exact i128/u64 maxima across all policy numeric fields", () => {
+      const maximumI128 = 2n ** 127n - 1n;
+      const maximumU64 = 2n ** 64n - 1n;
+      assert.deepEqual(
+        validateGuardPolicy(
+          samplePolicy({
+            per_tx_cap: 0n,
+            window_secs: 0n,
+            window_cap: 0n,
+            active_from: 0n,
+            active_until: 0n,
+            dms_grace_secs: 0n,
+            recipient_window_caps: [{ recipient: RECIPIENT, cap: 0n }],
+          }),
+        ),
+        [],
+      );
+      const failures = validateGuardPolicy(
+        samplePolicy({
+          per_tx_cap: maximumI128.toString() as unknown as bigint,
+          window_secs: maximumU64,
+          window_cap: maximumI128,
+          active_from: maximumU64.toString() as unknown as bigint,
+          active_until: 0n,
+          dms_grace_secs: maximumU64.toString() as unknown as bigint,
+          recipient_window_caps: [
+            { recipient: RECIPIENT, cap: maximumI128.toString() as unknown as bigint },
+          ],
+        }),
+      );
+      assert.deepEqual(failures, []);
+      assert.deepEqual(
+        validateGuardPolicy(samplePolicy({ active_from: 0n, active_until: maximumU64 })),
+        [],
+      );
+    });
+
+    it("rejects one-past-max i128/u64 values with the same range rule", () => {
+      const maximumI128 = 2n ** 127n - 1n;
+      const maximumU64 = 2n ** 64n - 1n;
+      const failures = validateGuardPolicy(
+        samplePolicy({
+          per_tx_cap: maximumI128 + 1n,
+          window_secs: (maximumU64 + 1n).toString() as unknown as bigint,
+          window_cap: (maximumI128 + 1n).toString() as unknown as bigint,
+          active_from: maximumU64 + 1n,
+          active_until: (maximumU64 + 1n).toString() as unknown as bigint,
+          dms_grace_secs: maximumU64 + 1n,
+          recipient_window_caps: [
+            { recipient: RECIPIENT, cap: (maximumI128 + 1n).toString() as unknown as bigint },
+          ],
+        }),
+      );
+      assert.deepEqual(
+        failures
+          .filter((failure) => failure.rule === "integer_out_of_range")
+          .map((failure) => failure.path),
+        [
+          "per_tx_cap",
+          "window_secs",
+          "window_cap",
+          "recipient_window_caps[0].cap",
+          "active_from",
+          "active_until",
+          "dms_grace_secs",
+        ],
       );
     });
   });
@@ -1702,11 +1859,94 @@ describe("validateGuardPolicy (SPEC §8)", () => {
   });
 });
 
+/**
+ * `freezePolicy` returns a frozen **copy**: the caller keeps ownership of the
+ * object it passed in (issue #293). Every assertion below is therefore about
+ * two separate values — the input, which must stay editable, and the returned
+ * policy, which must be immutable all the way down.
+ */
 describe("freezePolicy", () => {
-  it("returns the same object reference (no copy)", () => {
+  /** A policy carrying every nested collection, so each one can be checked. */
+  function fullPolicy(): PolicyConfig {
+    return samplePolicy({
+      protocols: [
+        { contract: TOKEN, fns: ["transfer", "approve"] },
+        { contract: GUARD, fns: null },
+      ],
+      recipient_window_caps: [{ recipient: RECIPIENT, cap: 10n }],
+      blocked_recipients: [RECIPIENT],
+    });
+  }
+
+  it("returns a distinct object with the same contents (does not return the input)", () => {
     const policy = samplePolicy();
     const frozen = freezePolicy(policy);
-    assert.equal(frozen, policy as unknown);
+    assert.notEqual(frozen, policy as unknown);
+    assert.deepEqual(frozen, policy);
+    assert.ok(Object.isFrozen(frozen));
+  });
+
+  it("leaves the caller's top-level object editable", () => {
+    const policy = samplePolicy();
+    freezePolicy(policy);
+    assert.equal(Object.isFrozen(policy), false);
+    policy.per_tx_cap = 9999n;
+    policy.paused = true;
+    assert.equal(policy.per_tx_cap, 9999n);
+    assert.equal(policy.paused, true);
+  });
+
+  it("leaves every nested collection of the caller's policy editable", () => {
+    const policy = fullPolicy();
+    freezePolicy(policy);
+
+    policy.assets.push(TOKEN);
+    policy.recipients.push(RECIPIENT);
+    policy.protocols.push({ contract: TOKEN, fns: null });
+    policy.protocols[0]!.fns!.push("swap");
+    policy.protocols[0]!.contract = TOKEN;
+    policy.recipient_window_caps!.push({ recipient: RECIPIENT, cap: 20n });
+    policy.recipient_window_caps![0]!.cap = 99n;
+    policy.blocked_recipients!.push(RECIPIENT);
+
+    assert.equal(policy.assets.length, 2);
+    assert.equal(policy.recipients.length, 2);
+    assert.equal(policy.protocols.length, 3);
+    assert.deepEqual(policy.protocols[0]!.fns, ["transfer", "approve", "swap"]);
+    assert.equal(policy.recipient_window_caps![1]!.cap, 20n);
+    assert.equal(policy.blocked_recipients!.length, 2);
+  });
+
+  it("shares no nested references with the caller's policy", () => {
+    const policy = fullPolicy();
+    const frozen = freezePolicy(policy);
+    const frozenProtocols = frozen.protocols as unknown as PolicyConfig["protocols"];
+    const frozenCaps = frozen.recipient_window_caps as unknown as RecipientWindowCap[];
+
+    assert.notEqual(frozen.assets, policy.assets);
+    assert.notEqual(frozen.recipients, policy.recipients);
+    assert.notEqual(frozen.protocols, policy.protocols);
+    assert.notEqual(frozenProtocols[0], policy.protocols[0]);
+    assert.notEqual(frozenProtocols[0]!.fns, policy.protocols[0]!.fns);
+    assert.notEqual(frozen.recipient_window_caps, policy.recipient_window_caps);
+    assert.notEqual(frozenCaps[0], policy.recipient_window_caps![0]);
+    // Addresses are immutable string primitives, so the arrays are copies while
+    // the elements are intentionally the same values — sharing them is safe.
+    assert.notEqual(frozen.blocked_recipients, policy.blocked_recipients);
+  });
+
+  it("editing the caller's policy after the call does not change the returned copy", () => {
+    const policy = fullPolicy();
+    const before = structuredClone(policy);
+    const frozen = freezePolicy(policy);
+
+    policy.assets.push(TOKEN);
+    policy.recipients.push(RECIPIENT);
+    policy.protocols[0]!.fns!.push("swap");
+    policy.recipient_window_caps![0]!.cap = 99n;
+    policy.blocked_recipients!.push(RECIPIENT);
+
+    assert.deepEqual(frozen, before);
   });
 
   it("freezes the top-level object — mutation throws in strict mode (ESM = strict)", () => {
@@ -1718,16 +1958,35 @@ describe("freezePolicy", () => {
 
   it("freezes the assets array — push throws", () => {
     const frozen = freezePolicy(samplePolicy());
+    assert.ok(Object.isFrozen(frozen.assets));
     assert.throws(() => {
       (frozen.assets as ContractAddress[]).push(TOKEN);
     }, TypeError);
   });
 
+  it("freezes the recipients array — push throws", () => {
+    const frozen = freezePolicy(samplePolicy());
+    assert.ok(Object.isFrozen(frozen.recipients));
+    assert.throws(() => {
+      (frozen.recipients as AccountAddress[]).push(RECIPIENT);
+    }, TypeError);
+  });
+
   it("freezes protocol rule objects and their fns arrays", () => {
     const policy = samplePolicy({
-      protocols: [{ contract: TOKEN, fns: ["transfer"] }],
+      protocols: [
+        { contract: TOKEN, fns: ["transfer"] },
+        { contract: GUARD, fns: null },
+      ],
     });
     const frozen = freezePolicy(policy);
+    assert.ok(Object.isFrozen(frozen.protocols));
+    assert.ok(Object.isFrozen(frozen.protocols[0]));
+    assert.ok(Object.isFrozen(frozen.protocols[0]!.fns));
+    assert.equal(frozen.protocols[1]!.fns, null);
+    assert.throws(() => {
+      (frozen.protocols as ProtocolRule[]).push({ contract: TOKEN, fns: null });
+    }, TypeError);
     assert.throws(() => {
       (frozen.protocols[0]!.fns as string[]).push("swap");
     }, TypeError);
@@ -1741,6 +2000,8 @@ describe("freezePolicy", () => {
     const frozen = freezePolicy(samplePolicy({ recipient_window_caps: caps }));
     const frozenCaps = (frozen as unknown as { recipient_window_caps: RecipientWindowCap[] })
       .recipient_window_caps;
+    assert.ok(Object.isFrozen(frozenCaps));
+    assert.ok(Object.isFrozen(frozenCaps[0]));
     assert.throws(() => {
       frozenCaps.push({ recipient: RECIPIENT, cap: 20n });
     }, TypeError);
@@ -1749,8 +2010,33 @@ describe("freezePolicy", () => {
     }, TypeError);
   });
 
-  it("still encodes correctly after freeze", () => {
+  it("freezes the blocked_recipients array — push throws", () => {
+    const frozen = freezePolicy(samplePolicy({ blocked_recipients: [RECIPIENT] }));
+    assert.ok(Object.isFrozen(frozen.blocked_recipients));
+    assert.throws(() => {
+      (frozen as unknown as { blocked_recipients: AccountAddress[] }).blocked_recipients.push(
+        RECIPIENT,
+      );
+    }, TypeError);
+  });
+
+  it("does not invent optional collections the caller omitted", () => {
     const frozen = freezePolicy(samplePolicy());
+    assert.equal(Object.hasOwn(frozen, "recipient_window_caps"), false);
+    assert.equal(Object.hasOwn(frozen, "blocked_recipients"), false);
+  });
+
+  it("is safe to call on a policy that was already frozen", () => {
+    const first = freezePolicy(fullPolicy());
+    // Re-freezing a returned policy is a no-op value-wise: a fresh copy is
+    // produced, so nothing is mutated and nothing throws.
+    const second = freezePolicy(structuredClone(first) as unknown as PolicyConfig);
+    assert.deepEqual(second, first);
+    assert.ok(Object.isFrozen(second));
+  });
+
+  it("still encodes correctly after freeze", () => {
+    const frozen = freezePolicy(fullPolicy());
     assert.doesNotThrow(() => policyToScVal(frozen));
   });
 
@@ -2105,6 +2391,34 @@ describe("ledger reads (policy and window from storage)", () => {
     const { policy, windowSpent } = await fetchGuardPolicyAndWindow(server, GUARD);
 
     assert.deepEqual(policy as unknown, { label: "live" });
+    assert.equal(windowSpent, 5n);
+  });
+
+  it("does not mistake a lone Window entry for an installed policy", async () => {
+    const windowValue = xdr.ScVal.scvMap([
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol("total"),
+        val: nativeToScVal(5, { type: "u64" }),
+      }),
+    ]);
+    const server = {
+      getLedgerEntries: () =>
+        Promise.resolve({
+          entries: [
+            {
+              key: {
+                contractData: {
+                  key: xdr.ScVal.scvVec([xdr.ScVal.scvSymbol("Window")]),
+                },
+              },
+              val: { contractData: { val: windowValue } },
+            },
+          ],
+        }),
+    } as unknown as LedgerServer;
+
+    const { policy, windowSpent } = await fetchGuardPolicyAndWindow(server, GUARD);
+    assert.equal(policy, null);
     assert.equal(windowSpent, 5n);
   });
 

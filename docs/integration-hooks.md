@@ -150,7 +150,7 @@ gating) without touching the validator contract the adapter depends on.
 
 ### The hook types
 
-```typescript
+```typescript no-check: fragment expects IAgentRuntime from the surrounding example
 export type Validator = (
 	runtime: IAgentRuntime,
 	message: Memory,
@@ -171,7 +171,7 @@ export type Handler = (
 Both hang off the `Action` interface, whose own doc comment calls it
 "`Action` (validate + handler)":
 
-```typescript
+```typescript no-check: excerpt from the host Action interface with fields omitted
 export interface Action {
 	/** Action name */
 	name: string;
@@ -191,7 +191,7 @@ export interface Action {
 `runtime.ts` calls `validate` and admits the action to the eligible set only when it
 returns truthy:
 
-```typescript
+```typescript no-check: fragment expects action from the surrounding example
 				try {
 					const ok = await action.validate(this, message, state);
 					if (ok) validated.push(action);
@@ -222,7 +222,7 @@ submits the transaction is never reached.
 
 Compose the guard check into `validate` rather than wrapping `handler`:
 
-```typescript
+```typescript no-check: adapter member excerpt needs the host Action type for callback inference
 validate: async (runtime, message, state, options) => {
   if (!(await baseValidate(runtime, message, state, options))) return false;
   const decision = await guard.preflight(intentFrom(message, state, options));
@@ -414,7 +414,7 @@ both were reviewed before writing the adapter:
 
 An MCP server exposes a tool by registering a handler. v2:
 
-```ts
+```ts no-check: fragment expects server from the surrounding example
 server.registerTool(
   "transfer_tokens",
   { description, inputSchema },
@@ -473,7 +473,7 @@ written against `Tool.execute(input, options)`, not against the language-model
 middleware (`wrapLanguageModel`), whose stream already contains tool-call
 arguments the model emitted.
 
-```ts
+```ts no-check: fragment expects ToolCallOptions from the surrounding example
 type Tool<INPUT, RESULT> = {
   execute?: (input: INPUT, options: ToolCallOptions) => Promise<RESULT>;
   // …description / inputSchema omitted
@@ -495,6 +495,23 @@ the guard first. `admissible` runs the original `execute` and returns its
 result unchanged; `blocked` throws `GuardBlockedError`; `undetermined` throws
 `PreFlightUndeterminedError` — both before `execute` is entered. A tool with no
 `execute` is returned untouched.
+
+## Shared example harness (issue #662)
+
+Adapter example tests use `tests/unit/example-harness.ts` instead of building
+their own spies and mock RPC servers. It exports:
+
+- `createFakeTransport(options?)` — an in-memory Soroban RPC server that records
+  every method call, simulates allowed transfers and returns a blocked diagnostic
+  for the blocked recipient. Pass `.server` as the example's `serverOverride`; it
+  never touches the network.
+- `createCaptureLogger()` — a `GuardLogger` + `BlockedHookLogger` that stores
+  every call in `.entries` for assertions instead of writing output.
+- `TEST_POLICY` — one valid, non-deny-all policy fixture (with
+  `HARNESS_GUARD` and the harness addresses) shared by the tests.
+
+When adding an adapter example test, reuse the harness and wrap the call in the
+file's offline check so a real network call fails the test.
 
 ## Compatibility smoke fixtures
 
